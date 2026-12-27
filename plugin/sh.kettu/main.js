@@ -48,7 +48,7 @@ const RARE = 0.1
  * @property {number} at When it last did something.
  * @property {number} turn The last turn the summary covers.
  * @property {boolean} dirty Whether something happened since the summary.
- * @property {boolean} [waiting] No usable turns, or manually cleared. Wait for turnEnded.
+ * @property {boolean} [waiting] No usable turns, or cleared. Wait for a new turn or explicit manual work.
  * @property {number} [deferred] Last unavailable attempt; give untouched notes a turn first.
  * @property {number} tries
  * @property {boolean} [dull] Whether nothing in it was worth a sentence.
@@ -123,11 +123,17 @@ async function on(key, fallback) {
 /** @type {Map<string, Promise<number | boolean>>} */
 const ranking = new Map()
 let preferenceRevision = 0
-kettu.on('settings.changed', ({ key }) => {
+kettu.on('settings.changed', async ({ key }) => {
   preferenceRevision++
+  const scopeChanged = ['summarize', 'dailyLimit', 'keepDays', 'keepCount'].includes(key)
+  if (scopeChanged) {
+    offers.clear()
+    if (writing?.manual) writing.stopped = true
+  }
   ranking.delete(key)
   vectors = new WeakMap()
   if (key === 'summarize') previous = new WeakMap()
+  if (scopeChanged || key === 'fill') await kettu.call('views.refresh', { view: 'home' })
 })
 
 /** @template {boolean | number} T @param {string} key @param {T} fallback @returns {Promise<T extends boolean ? boolean : number>} */
@@ -1231,13 +1237,14 @@ function asked(turns) {
 /**
  * One sentence about a session, written anew from the session each time: improving on the last
  * sentence would lose a little more of the beginning with every round.
- * @param {Note} note
+ * @param {Note} note @param {Round} run
  */
-async function summarize(note) {
+async function summarize(note, run) {
   const state = await load()
-  if (!(await verify(state, note)) || !(await on('summarize', true)) || !current(state, note)) return null
-  const turns = await readTurns(note.id, () => current(state, note))
-  if (!current(state, note)) return null
+  const allowed = () => !run.stopped && !run.failed && run.sent < run.max && current(state, note)
+  if (!(await verify(state, note)) || !(await on('summarize', true)) || !allowed()) return null
+  const turns = await readTurns(note.id, allowed)
+  if (!allowed()) return null
   // Earlier sessions can predate installation or a missed beforeSend event.
   if (turns.some(({ user }) => TEMPORARY.test(user))) {
     exclude(state, note.id)
@@ -1245,10 +1252,10 @@ async function summarize(note) {
   }
   if (turns.length && turns[0].number !== 1) return null
   const turn = turns.at(-1)?.number ?? 0
-  if (!turn || turn <= note.turn) return { waiting: true }
+  if (!turn || turn < note.turn || (!run.manual && turn === note.turn)) return { waiting: true, summary: '' }
   const last = turns.at(-1)
   const prior = previous.get(note)
-  if (last && prior && turn === note.turn + 1 && THANKS.test(last.user.trim()) && WELCOME.test(last.assistant.trim())) {
+  if (!run.single && last && prior && turn === note.turn + 1 && THANKS.test(last.user.trim()) && WELCOME.test(last.assistant.trim())) {
     if (!(await verify(state, note)) || !(await on('summarize', true)) || previous.get(note) !== prior) return null
     previous.delete(note)
     return { ...prior, turn, dull: false }
@@ -1266,7 +1273,8 @@ async function summarize(note) {
     .filter((text) => text !== '')
   // A short coding reply can still be useful. When only ambiguous diagnostics
   // remain, keep the title without asking a model or classifying it as small talk.
-  if (size(user + answers.join(' ')) < WORTH && !(hasTool && answers.length)) {
+  const length = size(user + answers.join(' '))
+  if (length < WORTH && !(hasTool && answers.length) && !(run.single && length > 0)) {
     return { summary: '', words: '', turn, dull: !hasTool }
   }
   const said = [
@@ -1277,18 +1285,21 @@ async function summarize(note) {
   // Revalidate after reading. Reserve a slot synchronously with dispatch, never for skipped work.
   if (!(await verify(state, note))) return null
   const [limit, enabled] = await Promise.all([number('dailyLimit', 30), on('summarize', true)])
-  if (!enabled || !current(state, note)) return null
+  if (!enabled || !allowed()) return null
   const day = today()
   if (state.spent.day !== day) state.spent = { day, count: 0 }
   if (state.spent.count >= limit) return null
   state.spent.count += 1
-  const { text } = await kettu.call('models.ask', {
+  run.sent += 1
+  const request = kettu.call('models.ask', {
     system: INSTRUCTIONS,
     prompt:
       `Title: ${note.title}\n` +
       `\n<conversation>\n${hide(said).replace(/</g, '&lt;').replace(/>/g, '&gt;')}\n</conversation>`,
     maxTokens: 400,
   })
+  // Account for dispatched calls even if the host reloads while the model is still answering.
+  const [{ text }] = await Promise.all([request, save()])
   if (!(await on('summarize', true)) || !current(state, note)) return null
   const [sentence = '', words = ''] = hide(text).trim().split(/\n?\s*\**(?:keywords|关键词)\**\s*[:：]\**/i)
   // A small model may say why before it gives the dash.
@@ -1299,7 +1310,16 @@ async function summarize(note) {
   return { summary, words: summary === '' ? '' : tidy(words, WORDS_CHARS), turn, dull: summary === '' }
 }
 
-/** The summaries being written now, for the page; null when none are. @type {{ done: number, total: number } | null} */
+/** @typedef {{ notes: Note[], max: number, single: boolean }} Offer */
+/** @typedef {{ manual: boolean, single: boolean, max: number, done: number, total: number, sent: number, written: number, stopped: boolean, failed: boolean }} Round */
+
+// Buttons carry opaque, single-use IDs. Only an in-memory snapshot can authorize a manual run.
+/** @type {Map<string, Offer>} */
+const offers = new Map()
+let offerId = 0
+/** @type {Round | null} */
+let lastManual = null
+/** @type {Round | null} */
 let writing = null
 // Calendar day in the runtime's local zone.
 function today() {
@@ -1327,62 +1347,82 @@ async function due() {
     .sort((a, b) => (a.deferred ?? 0) - (b.deferred ?? 0) || b.at - a.at)
 }
 
-/** One summary. False when the model failed, which is the same for the next one. @param {Note} note */
-async function write(note) {
+/** A failure stops the rest of the batch. @param {Note} note @param {Round} run */
+async function write(note, run) {
   const state = await load()
   try {
-    const done = await summarize(note)
+    const done = await summarize(note, run)
     if (!current(state, note)) return true
+    // A failed or empty rewrite must never discard an existing handoff.
+    if (run.single && note.summary && !done?.summary) return true
+    if (run.stopped && !done) return true
     if (!done) {
       note.deferred = Date.now()
       return true
     }
     delete note.deferred
+    delete note.waiting
     Object.assign(note, done, { dirty: false, tries: 0 })
+    if (done.summary) run.written++
     return true
   } catch (error) {
     if (!current(state, note)) return true
-    if (/No session/i.test(String(error))) {
-      delete state.notes[note.id]
-      return true
+    if (/\bNo session\b/i.test(String(error))) {
+      // A model/provider can report a missing session too. Only Kettu can confirm deletion.
+      await verify(state, note)
+      if (!current(state, note)) return true
     }
-    if (++note.tries >= TRIES) note.dirty = false
+    if (!run.manual && ++note.tries >= TRIES) note.dirty = false
     state.trouble = tidy(String(error), 200)
     console.warn(`Could not summarize a session: ${state.trouble}`)
     return false
   }
 }
 
-/** Writes at most `most` of the summaries that are due. @param {number} most */
-async function writeDue(most) {
+/** Shared workers and daily budget for automatic and explicitly confirmed work.
+ * @param {number} most @param {Offer} [offer] */
+async function writeDue(most, offer) {
   if (writing) {
-    again ||= most === Infinity
+    again ||= most === Infinity && !offer
     return
   }
-  writing = { done: 0, total: 0 }
   try {
     do {
       again = false
+      /** @type {Round} */
+      const run = {
+        manual: !!offer, single: offer?.single ?? false, max: offer?.max ?? most,
+        done: 0, total: offer?.notes.length ?? 0, sent: 0, written: 0, stopped: false, failed: false,
+      }
+      writing = run
       const state = await load()
+      const limit = await number('dailyLimit', 30)
       const day = today()
       if (state.spent.day !== day) state.spent = { day, count: 0 }
-      const left = Math.max(0, (await number('dailyLimit', 30)) - state.spent.count)
-      const queue = (await due()).slice(0, Math.min(most, left))
-      writing = { done: 0, total: queue.length }
-      let failed = false
-      if (queue.length) state.trouble = ''
+      run.max = Math.min(run.max, Math.max(0, limit - state.spent.count))
+      const queue = offer ? offer.notes : (await due()).slice(0, run.max)
+      run.total = queue.length
+      if (queue.length) {
+        offers.clear()
+        state.trouble = ''
+        lastManual = null
+      }
       const work = async () => {
-        for (let note = queue.shift(); note && !failed; note = queue.shift()) {
-          // Its project may have been unticked, or summaries turned off, since the round began.
-          if (current(state, note) && (await on('summarize', true))) {
-            if (!(await write(note))) failed = true
+        while (!run.failed && !run.stopped && run.sent < run.max) {
+          const note = queue.shift()
+          if (!note) return
+          if (current(state, note) && (await on('summarize', true)) && !run.stopped) {
+            if (!(await write(note, run))) run.failed = true
             await save()
           }
-          if (writing) writing.done += 1
+          run.done++
           await kettu.call('views.refresh', { view: 'home' })
         }
       }
-      await Promise.all(Array.from({ length: Math.min(BESIDE, queue.length) }, work))
+      await Promise.all(Array.from({ length: Math.min(BESIDE, queue.length, run.max) }, work))
+      if (run.manual) lastManual = run
+      // A separate Save click can ask for normal backfill. Never replay a manual offer.
+      offer = undefined
     } while (again)
   } finally {
     writing = null
@@ -1391,9 +1431,9 @@ async function writeDue(most) {
   }
 }
 
-/** Starts writing all that is due and does not wait for it. */
-function writeNow() {
-  writeDue(Infinity).catch((error) => console.warn(`Could not write the summaries: ${error}`))
+/** @param {Offer} [offer] */
+function writeNow(offer) {
+  writeDue(Infinity, offer).catch((error) => console.warn(`Could not write the summaries: ${error}`))
 }
 
 let waking = false
@@ -1451,15 +1491,52 @@ const BEFORE_YOU_TURN_IT_ON = {
     'Redaction is incomplete—avoid confidential projects. Local notes are unencrypted. No network permission.',
 }
 
+/** No speculative reads. A bulk run skips existing handoffs and completed no-summary decisions.
+ * @param {Note} note */
+function missing(note) {
+  return !note.summary && !note.dull && (!note.turn || note.dirty || note.waiting || note.tries >= TRIES)
+}
+
+/** Bind the count and the exact notes to Kettu's confirmation, not to the next page refresh.
+ * @param {Note[]} notes @param {number} left @param {boolean} zh
+ * @param {'single'|'trial'|'all'|'project'} scope
+ * @returns {import('../../vendor/plugin-api/index.d.ts').ViewAction} */
+function manualButton(notes, left, zh, scope) {
+  const single = scope === 'single'
+  const n = notes.length
+  const max = Math.min(n, left)
+  const label = single
+    ? notes[0].summary ? (zh ? '重新生成摘要' : 'Regenerate summary') : (zh ? '立即生成摘要' : 'Summarize now')
+    : scope === 'trial' ? (zh ? `先补最近 ${n} 个` : `Try latest ${n}`)
+    : scope === 'project' ? (zh ? `补齐本项目（${n} 个）` : `Fill gaps in this project (${n})`)
+    : zh ? `补齐缺失摘要（${n} 个）` : `Fill missing summaries (${n})`
+  if (!left) return { id: 'quotaReached', label, disabled: true }
+  const id = `manual.${Date.now()}.${++offerId}`
+  offers.set(id, { notes, max, single })
+  const target = single ? (zh ? '仅此会话' : 'This session only')
+    : scope === 'project' ? (zh ? `本项目 ${n} 个会话` : `${n} sessions in this project`)
+    : zh ? `已勾选项目中最近 ${n} 个缺少摘要的会话` : `Latest ${n} missing summaries across selected projects`
+  return {
+    id, label,
+    // Billable calls cannot be undone. Kettu confirms destructive actions before delivery.
+    destructive: true,
+    confirm: zh
+      ? `${target}，本批最多 ${max} 次请求，今日剩余 ${left} 次。将把标题和脱敏后的对话片段发给轻量模型，可能消耗大量额度并产生费用。已发出的请求无法撤回。确定继续？`
+      : `${target}. Up to ${max} requests, ${left} left today. Titles and redacted excerpts go to the light model. This may use substantial quota and incur charges. Sent requests cannot be recalled. Continue?`,
+  }
+}
+
 const PER_PAGE = 10
 
 /**
  * What is kept of one project: closed until the user opens it, and then a page at a time.
  * @param {string} id @param {string} title @param {Note[]} notes
  * @param {import('../../vendor/plugin-api/index.d.ts').ViewRequest['tables']} tables @param {boolean} zh
+ * @param {number | null} left @param {boolean} multiple
  * @returns {import('../../vendor/plugin-api/index.d.ts').PageBlock}
  */
-function shelf(id, title, notes, tables, zh) {
+function shelf(id, title, notes, tables, zh, left, multiple) {
+  const gaps = left !== null && multiple ? notes.filter(missing) : []
   const pages = Math.ceil(notes.length / PER_PAGE)
   // The page asked for may be gone, as after forgetting the last session on it.
   const page = Math.min(Math.max(1, tables?.[id]?.page ?? 1), pages)
@@ -1486,11 +1563,13 @@ function shelf(id, title, notes, tables, zh) {
           actions: [
             { id: 'open', label: zh ? '打开原会话' : 'Open the session' },
             { id: 'show', label: zh ? '查看记下的内容' : 'See what is kept', open: { view: 'note', params: { id: note.id } } },
+            ...(left !== null ? [manualButton([note], left, zh, 'single')] : []),
             { id: 'forget', label: zh ? '忘掉' : 'Forget' },
           ],
         })),
         ...(pages > 1 ? { paging: { page, pages, total: notes.length } } : {}),
       },
+      ...(left !== null && gaps.length ? [{ type: /** @type {const} */ ('buttons'), actions: [manualButton(gaps, left, zh, 'project')] }] : []),
     ],
   }
 }
@@ -1525,13 +1604,27 @@ kettu.on('view.data', async ({ view, params, tables, locale }) => {
       : { type: 'disclosure', id: 'terms', title: zh ? '隐私说明' : 'Privacy', blocks: [{ type: 'text', text: terms }] },
   )
   if (state.trouble) {
-    blocks.push({ type: 'notice', tone: 'warning', title: zh ? '上次写摘要失败，暂时只用标题' : 'The last summary failed; titles are used', text: state.trouble })
+    blocks.push({ type: 'notice', tone: 'warning', title: zh ? '上次生成摘要失败，已保留原有内容' : 'Summary failed. Existing notes were kept.', text: state.trouble })
   }
   blocks.push({
     type: 'text',
     text: zh ? '语义召回目前仅支持中文。英文和技术名词仍可按字面匹配。'
       : 'Semantic matching currently supports Chinese only. English words and technical names still match literally.',
   })
+  const [enabled, limit, fillCount] = await Promise.all([on('summarize', true), number('dailyLimit', 30), number('fill', FILL)])
+  const spent = state.spent.day === today() ? state.spent.count : 0
+  const left = Math.max(0, Math.floor(limit - spent))
+  if (found.size) {
+    const auto = fillCount
+      ? zh ? `保存后会为每个勾选项目最近 ${fillCount} 个已闲置会话自动补写摘要。若想自己决定首次用量，请先把「给多少个旧会话补写摘要」设为 0。`
+        : `Saving can backfill the latest ${fillCount} idle sessions per project. Set “Summaries for earlier sessions” to 0 first to manage initial usage manually.`
+      : zh ? '旧会话需手动补写，有新消息后仍会自动生成摘要。' : 'Earlier chats need manual backfill. New turns can still trigger automatic summaries.'
+    blocks.push({ type: 'text', text: enabled
+      ? zh ? `${auto}轻量模型可能产生费用，今日还可请求 ${left} 次。`
+        : `${auto} Light model calls may incur charges. ${left} requests left today.`
+      : zh ? '已关闭「生成摘要」，仅使用标题。手动生成也需先开启此设置。'
+        : 'Summaries are off. Enable them in settings to generate summaries manually.' })
+  }
   blocks.push(
     found.size === 0
       ? { type: 'empty', icon: 'folder', title: zh ? '还没有会话可选' : 'There are no sessions to choose from yet' }
@@ -1545,21 +1638,49 @@ kettu.on('view.data', async ({ view, params, tables, locale }) => {
           submit: { id: 'choose', label: zh ? '保存' : 'Save' },
         },
   )
-  const waiting = (await due()).length
-  const spent = state.spent.day === today() ? state.spent.count : 0
-  const limit = await number('dailyLimit', 30)
+  // Keep a few open pages, without evicting a button partway through this render.
+  if (offers.size > 2 * KEEP_TOTAL) offers.clear()
+  const budget = enabled && !writing ? left : null
+  const gaps = enabled ? notes.filter(missing) : []
   if (writing) {
-    blocks.push({ type: 'progress', label: zh ? '正在写摘要' : 'Writing summaries', done: writing.done, total: Math.max(1, writing.total) })
-  } else if (waiting > 0 && spent >= limit) {
-    blocks.push({ type: 'notice', tone: 'info', text: zh ? `今天已请求 ${spent} 次，到了每日上限；还有 ${waiting} 个明天继续。` : `${spent} requests today, which is the limit. ${waiting} more wait for tomorrow.` })
-  } else if (waiting > 0) {
-    blocks.push({ type: 'buttons', actions: [{ id: 'write', label: zh ? `现在写摘要（${Math.min(waiting, limit - spent)} 个）` : `Write ${Math.min(waiting, limit - spent)} summaries now` }] })
+    const run = writing
+    const label = run.stopped || run.failed ? (zh ? '正在等待已发出的请求结束' : 'Waiting for requests already sent')
+      : zh ? `正在写摘要，已请求 ${run.sent} 次` : `Writing summaries · ${run.sent} requests sent`
+    blocks.push({ type: 'progress', label, done: run.done, total: Math.max(1, run.total) })
+    if (run.manual && !run.stopped && !run.failed) blocks.push({ type: 'buttons', actions: [
+      { id: 'stopManual', label: zh ? '停止本批' : 'Stop this batch' },
+    ] })
+  } else if (enabled && notes.length) {
+    if (lastManual) {
+      const { stopped, done, total, written, sent } = lastManual
+      blocks.push({ type: 'text', text: zh
+        ? `上次手动处理${stopped ? '已停止' : ''}，已检查 ${done}/${total} 个会话，请求 ${sent} 次，生成 ${written} 份摘要。`
+        : `Last manual batch${stopped ? ' stopped' : ''} · ${done}/${total} checked, ${sent} requests, ${written} summaries.` })
+    }
+    if (!left) {
+      const waiting = (await due()).length
+      const next = waiting ? (zh ? `；还有 ${waiting} 个明天继续自动处理。` : ` ${waiting} automatic summaries wait for tomorrow.`) : (zh ? '。' : '')
+      blocks.push({
+        type: 'notice', tone: 'info',
+        text: zh ? `今天已请求 ${spent} 次，已达每日上限${next}手动生成也计入上限。可等明天再试，或在设置中调整「每天最多请求摘要」。调高后自动处理也可能产生额外费用。`
+          : `Daily limit reached (${spent} requests).${next} Manual summaries share this limit. Try tomorrow or adjust “Daily summary requests” in settings. Raising it can also increase automatic charges.`,
+        ...(gaps.length ? { actions: [manualButton(gaps, 0, zh, 'all')] } : {}),
+      })
+    } else if (gaps.length) {
+      blocks.push({ type: 'text', text: zh
+        ? '手动补齐仅处理已勾选项目中缺少摘要的会话，按最近活动排序，无需等待 15 分钟。跳过进行中的会话。展开项目可单独生成或重写。'
+        : 'Fill gaps newest first across selected projects, without the 15-minute wait. Active sessions are skipped. Expand a project to generate or rewrite one summary.' })
+      blocks.push({ type: 'buttons', actions: [
+        manualButton(gaps, left, zh, 'all'),
+        ...(Math.min(left, gaps.length) > 5 ? [manualButton(gaps.slice(0, 5), left, zh, 'trial')] : []),
+      ] })
+    }
   }
   if (notes.length > 0) {
     blocks.push({ type: 'heading', text: zh ? `已记下 ${notes.length} 个会话` : `${notes.length} sessions kept` })
     Object.entries(state.projects).forEach(([key, name], place) => {
       const mine = notes.filter((note) => note.project === key)
-      if (mine.length > 0) blocks.push(shelf(`kept-${place}`, name || (zh ? '不属于任何项目' : 'Without a project'), mine, tables, zh))
+      if (mine.length > 0) blocks.push(shelf(`kept-${place}`, name || (zh ? '不属于任何项目' : 'Without a project'), mine, tables, zh, budget, Object.keys(state.projects).length > 1))
     })
     blocks.push({
       type: 'buttons',
@@ -1568,7 +1689,7 @@ kettu.on('view.data', async ({ view, params, tables, locale }) => {
           id: 'clearSummaries',
           label: zh ? '清除摘要和关键词' : 'Clear summaries and keywords',
           destructive: true,
-          confirm: zh ? '保留标题，清除全部摘要和关键词？会话有新消息后可能重新生成。' : 'Keep titles only? New turns may generate summaries again.',
+          confirm: zh ? '保留标题，清除全部摘要和关键词？手动补写或会话有新消息后可能重新生成。' : 'Keep titles only? Manual requests or new turns may generate summaries again.',
         },
         {
           id: 'clear',
@@ -1591,10 +1712,24 @@ kettu.on('view.action', async ({ action, row, values, locale }) => {
     await kettu.call('ui.focusSession', row)
     return {}
   }
-  if (action === 'write') {
-    writeNow()
-    return { notice: zh ? '开始写摘要，写好一个显示一个' : 'Writing; each shows here once it is done' }
+  if (action === 'stopManual') {
+    if (writing?.manual) writing.stopped = true
+    return { notice: zh ? '本批不再发起新请求，已发出的请求仍可能计费。' : 'No new requests in this batch. Sent requests may still incur charges.' }
   }
+  if (action.startsWith('manual.')) {
+    const offer = offers.get(action)
+    const stale = { error: zh ? '任务或设置已变化，请刷新后重新确认。' : 'The selection changed. Refresh and confirm again.' }
+    if (!offer || writing || (offer.single && row !== offer.notes[0].id)) return stale
+    await prune()
+    const [enabled, limit] = await Promise.all([on('summarize', true), number('dailyLimit', 30)])
+    if (offers.get(action) !== offer || writing || !enabled || (state.spent.day === today() && state.spent.count >= limit)) return stale
+    if (offer.notes.some(note => !current(state, note) || (!offer.single && !missing(note)))) return stale
+    offers.clear()
+    writeNow(offer)
+    return { notice: zh ? `开始手动处理，本批最多请求 ${offer.max} 次。` : `Starting manual summaries. Up to ${offer.max} requests.` }
+  }
+  offers.clear()
+  lastManual = null
   if (action === 'choose') {
     vectors = new WeakMap()
     previous = new WeakMap()
@@ -1624,7 +1759,7 @@ kettu.on('view.action', async ({ action, row, values, locale }) => {
     }
     state.trouble = ''
     await save()
-    return { notice: zh ? '已清除摘要和关键词，等会话有新消息再写' : 'Cleared. Only new turns can trigger another summary.' }
+    return { notice: zh ? '已清除摘要和关键词，可手动补齐或等待新消息。' : 'Cleared. Fill gaps manually or wait for new turns.' }
   }
   if (action !== 'clear' && !(action === 'forget' && row)) return { error: `No action ${action}` }
   const gone = action === 'clear' ? Object.keys(state.notes) : [String(row)]

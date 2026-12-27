@@ -49,6 +49,14 @@ Requires **Kettu 0.1.109** or later. No project is selected on first install, so
 
 At any time, you can forget a single note, clear all generated summaries and keywords, or deselect a project to delete its notes. Requests already sent cannot be recalled.
 
+## Manual summaries
+
+To control initial usage, leave **Write summaries** on and set **Summaries for earlier sessions** to **0** before selecting projects and saving. Chats with new turns can still be summarized automatically after they go idle.
+
+- **Fill missing summaries** works through retained sessions, newest first. Use **Try latest 5** when more than five sessions and requests are available. With multiple projects, expand one to fill only its gaps. Batches skip existing summaries and sessions already judged to need no summary.
+- **Summarize now** or **Regenerate summary** in a row’s menu bypasses the 15-minute wait. Running, archived and temporary chats are skipped. A rewrite that yields no usable result keeps the previous summary.
+- **Cost and control**. The confirmation shows the maximum requests for this batch and the remaining daily allowance. Each session may send its title and redacted excerpts to the light model once per batch. Large batches can incur substantial charges depending on your model, usage and provider. Manual and automatic requests share the daily limit. **Stop this batch** prevents new requests in this batch. Calls already sent may still be billed. Unfinished manual work does not roll over to the next day.
+
 ## Privacy, data flow, and permissions
 
 - **Two model data flows for past chats:**

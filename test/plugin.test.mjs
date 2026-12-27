@@ -531,9 +531,9 @@ test('a higher number in the settings reaches the project there is, by the butto
   await settle(plugin)
   assert.equal(summed(plugin), 3)
   plugin.setSetting('fill', 20)
-  const [button] = (await look(plugin)).find(({ actions }) => actions?.[0].id === 'write').actions
+  const button = batch(await look(plugin))
   assert.match(button.label, /17 个/)
-  await plugin.hook('view.action', { view: 'home', action: 'write', params: {}, locale: 'zh-CN' })
+  await click(plugin, button)
   await settle(plugin)
   assert.equal(summed(plugin), 20)
 })
@@ -551,6 +551,225 @@ test('a model that fails is not asked for all of them', async () => {
   await choose(plugin, ['shop'])
   await settle(plugin)
   assert.ok(plugin.questions.length <= 2)
+})
+
+// A confirmation is attached to each billable action. Tests simulate accepting it.
+const click = (plugin, button, row) => plugin.hook('view.action', { view: 'home', action: button.id, row, params: {}, locale: 'zh-CN' })
+const batch = blocks => blocks.flatMap(b => b.actions ?? []).find(a => a.label.startsWith('补齐缺失摘要'))
+const single = (blocks, id) => shelves(blocks).flatMap(s => s.blocks[0].rows)
+  .find(r => r.id === id).actions.find(a => /^(重新生成摘要|立即生成摘要)/.test(a.label))
+const stopBatch = blocks => blocks.flatMap(b => b.actions ?? []).find(a => a.label === '停止本批')
+
+test('manual fill offers a costed preview even before idle, independent of the automatic cap', async () => {
+  let reads = 0
+  const data = earlier(8)
+  data.sessions[0].updatedAt = NOW
+  const p = fresh({ ...data, settings: { fill: 0, dailyLimit: 7 }, sessionsRead: ({ id }) => {
+    reads++
+    return { turns: data.turns[id], moreBefore: null }
+  } })
+  assert.match(JSON.stringify(await look(p)), /费用/)
+  await choose(p, ['shop'])
+  await settle(p)
+  const page = await look(p)
+  const button = batch(page)
+  assert.equal(button.destructive, true)
+  assert.match(button.confirm, /最多 7 次/)
+  assert.match(button.confirm, /费用/)
+  assert.match(button.confirm, /脱敏/)
+  assert.equal(reads, 0)
+  assert.equal(p.questions.length, 0)
+  const trial = page.flatMap(b => b.actions ?? []).find(a => /最近 5 个/.test(a.label))
+  assert.match(trial.confirm, /最多 5 次/)
+  await click(p, trial)
+  await settle(p)
+  assert.equal(summed(p), 5)
+  assert.ok(kept(p).s0.summary)
+  assert.equal(kept(p).s5.summary, '')
+  assert.ok((await click(p, button)).error, 'a stale or duplicate action cannot charge again')
+  const rest = batch(await look(p))
+  assert.match(rest.confirm, /最多 2 次/)
+  await click(p, rest)
+  await settle(p)
+  assert.equal(summed(p), 7)
+  assert.equal(p.questions.length, 7)
+  const exhausted = await look(p)
+  assert.equal(batch(exhausted).disabled, true)
+  assert.equal(single(exhausted, 's0').disabled, true)
+  assert.match(JSON.stringify(exhausted), /每日上限.*每天最多请求摘要/)
+  assert.ok((await click(p, batch(exhausted))).error)
+  await p.advance(DAY)
+  assert.equal(p.questions.length, 7, 'manual fill never schedules extra requests tomorrow')
+})
+
+test('single rewrite can cover the same turn, even for short content, preserving a good fallback', async () => {
+  for (const result of ['新结果\nKeywords: 补充词', '-', 'error', 'No session for provider']) {
+    const p = load([{ ...LOGIN, words: '旧词' }], { turns: { a: [turn(1, '如何限流', '用 Redis')] },
+      modelsAsk: () => { if (result === 'error' || result.startsWith('No session')) throw Error(result); return result } })
+    const page = await look(p)
+    assert.equal(batch(page), undefined)
+    const button = single(page, 'a')
+    assert.match(button.label, /重新生成/)
+    assert.match(button.confirm, /最多 1 次/)
+    await click(p, button, 'a')
+    await settle(p)
+    assert.equal(p.questions.length, 1)
+    assert.equal(kept(p).a.summary, result.startsWith('新') ? '新结果' : LOGIN.summary)
+    assert.equal(kept(p).a.words, result.startsWith('新') ? '补充词' : '旧词')
+  }
+})
+
+test('clearing never triggers a paid refill, explicit manual fill can restore it', async () => {
+  const p = load([LOGIN], { turns: { a: [turn(1, LONG, LONG)] }, modelsAsk: () => '重新整理' })
+  await click(p, { id: 'clearSummaries' })
+  await p.advance(20 * MINUTE)
+  assert.equal(p.questions.length, 0)
+  await click(p, batch(await look(p)))
+  await settle(p)
+  assert.equal(kept(p).a.summary, '重新整理')
+  assert.equal(kept(p).a.waiting, undefined)
+})
+
+test('project action stays scoped, and both locales show the correct confirmation within host limits', async () => {
+  const p = load([LOGIN, note('n', '商城库存', '', { turn: 0 }), note('blog', '旅行', '', { project: 'blog', turn: 0 })],
+    { turns: { n: [turn(1, LONG, LONG)], blog: [turn(1, LONG, LONG)] }, modelsAsk: () => '整理完毕' })
+  for (const locale of ['en', 'zh-CN']) {
+    const { blocks } = await p.hook('view.data', { view: 'home', params: {}, locale })
+    const buttons = blocks.flatMap(b => b.actions ?? [])
+    for (const { blocks: [table, project] } of shelves(blocks)) {
+      buttons.push(...project.actions)
+      for (const row of table.rows) {
+        assert.equal(row.actions.length, 4)
+        assert.equal(row.actions[0].id, 'open')
+        buttons.push(...row.actions)
+      }
+    }
+    const manual = buttons.filter(b => b.id.startsWith('manual.'))
+    assert.equal(manual.length, 6)
+    for (const a of manual) {
+      assert.match(a.id, /^[A-Za-z0-9_.:-]{1,64}$/)
+      assert.ok(a.destructive && a.confirm.length <= 300 && a.label.length <= 60)
+      assert.match(a.confirm, locale === 'en' ? /charges/ : /费用/)
+    }
+  }
+  const [shop] = shelves(await look(p))
+  await click(p, shop.blocks[1].actions[0])
+  await settle(p)
+  assert.equal(p.questions.length, 1)
+  assert.equal(kept(p).n.summary, '整理完毕')
+  assert.equal(kept(p).a.summary, LOGIN.summary)
+  assert.equal(kept(p).blog.summary, '')
+})
+
+test('manual requests reject stale rows, disabled summaries, changed turns and unwanted projects', async () => {
+  for (const event of ['disabled', 'forget', 'untick', 'newTurn', 'otherRow', 'clearSummaries']) {
+    const p = load([note('a', '工作', '', { turn: 0 })], { settings: { fill: 0 },
+      sessionsRead: () => { throw Error('unexpected read') } })
+    const button = single(await look(p), 'a')
+    if (event === 'disabled') p.setSetting('summarize', false)
+    else if (event === 'untick') await choose(p, [])
+    else if (event === 'newTurn') await p.emit('session.turnEnded', { session: session('a', '新一轮') })
+    else if (event !== 'otherRow') await click(p, { id: event }, 'a')
+    await settle(p)
+    assert.ok((await click(p, button, event === 'otherRow' ? 'b' : 'a')).error, event)
+    await settle(p)
+    assert.equal(p.questions.length, 0)
+    if (event === 'disabled') assert.doesNotMatch(JSON.stringify(await look(p)), /manual\./)
+  }
+})
+
+test('manual bulk skips running, archived, moved and temporary sessions and verifies before sending', async () => {
+  const ids = ['running', 'archived', 'moved', 'marked', 'pending', 'ok']
+  const notes = ids.map(id => note(id, id, '', { turn: 0, at: NOW }))
+  const sessions = ids.map(id => session(id, id, {
+    archived: id === 'archived', projectKey: id === 'moved' ? 'other' : 'shop',
+    state: id === 'running' ? 'running' : 'ready',
+  }))
+  const reads = []
+  const p = load(notes, { sessions, settings: { fill: 0, dailyLimit: 1 },
+    sessionsRead: ({ id }) => {
+      reads.push(id)
+      if (id === 'pending') sessions.find(s => s.id === id).state = 'running'
+      return { turns: [turn(1, id === 'marked' ? '[临时] ' + LONG : LONG, LONG)], moreBefore: null }
+    }, modelsAsk: () => '合法结果' })
+  await click(p, batch(await look(p)))
+  await settle(p)
+  assert.deepEqual(reads, ['marked', 'pending', 'ok'])
+  assert.equal(p.questions.length, 1)
+  assert.match(p.questions[0].prompt, /Title: ok/)
+  assert.equal(kept(p).marked, undefined)
+  assert.equal(kept(p).ok.summary, '合法结果')
+})
+
+test('stop halts queued manual calls, preserves in-flight work and accounts for it immediately', async () => {
+  const open = []
+  const p = fresh({ ...earlier(10), settings: { fill: 0 }, modelsAsk: () => new Promise(resolve => open.push(resolve)) })
+  await choose(p, ['shop'])
+  await settle(p)
+  const button = batch(await look(p))
+  const results = await Promise.all([click(p, button), click(p, button)])
+  assert.equal(results.filter(r => r.error).length, 1)
+  await settle(p)
+  assert.equal(open.length, 2)
+  assert.equal(p.storage.get('state').spent.count, 2)
+  const page = await look(p)
+  assert.equal(page.find(b => b.type === 'progress').total, 10)
+  assert.equal(batch(page), undefined)
+  await click(p, stopBatch(page))
+  open.forEach(done => done('已完成'))
+  await settle(p)
+  assert.equal(p.questions.length, 2)
+  assert.equal(summed(p), 2)
+  assert.match(JSON.stringify(await look(p)), /已停止.*请求 2 次，生成 2 份/)
+  await p.advance(60 * MINUTE)
+  assert.equal(p.questions.length, 2)
+})
+
+test('stop, a changed setting, or clearing notes during a manual read prevents dispatch', async () => {
+  for (const event of ['stop', 'disabled', 'clear', 'untick']) {
+    let release
+    const gate = new Promise(resolve => { release = resolve })
+    const p = load([note('a', '工作', '', { turn: 0, at: NOW })], { settings: { fill: 0 },
+      sessionsRead: async () => { await gate; return { turns: [turn(1, LONG, LONG)], moreBefore: null } } })
+    await click(p, batch(await look(p)))
+    await settle(p)
+    if (event === 'stop') await click(p, stopBatch(await look(p)))
+    if (event === 'disabled') p.setSetting('summarize', false)
+    if (event === 'clear') await click(p, { id: 'clearSummaries' })
+    if (event === 'untick') await choose(p, [])
+    release()
+    await settle(p)
+    assert.equal(p.questions.length, 0, event)
+    assert.equal(p.storage.get('state').spent.count, 0, event)
+  }
+})
+
+test('manual retry is available after automatic failures without enabling a new series of retries', async () => {
+  const p = load([note('a', '重试', '', { tries: 3, turn: 0 })],
+    { turns: { a: [turn(1, LONG, LONG)] }, modelsAsk: () => { throw new Error('unavailable') } })
+  await click(p, batch(await look(p)))
+  await settle(p)
+  assert.equal(p.questions.length, 1)
+  assert.equal(p.storage.get('state').spent.count, 1)
+  await p.advance(30 * MINUTE)
+  assert.equal(p.questions.length, 1)
+  assert.equal(kept(p).a.tries, 3)
+})
+
+test('a confirmed cap cannot grow at midnight or during a burst of duplicate actions', async () => {
+  const p = fresh({ ...earlier(8), settings: { dailyLimit: 6, fill: 0 } })
+  await choose(p, ['shop'])
+  await settle(p)
+  const trial = (await look(p)).flatMap(b => b.actions ?? []).find(a => /最近 5 个/.test(a.label))
+  await click(p, trial)
+  await settle(p)
+  const button = batch(await look(p))
+  assert.match(button.confirm, /最多 1 次/)
+  await p.advance(DAY)
+  await Promise.all(Array.from({ length: 5 }, () => click(p, button)))
+  await settle(p)
+  assert.equal(p.questions.length, 6)
+  assert.equal(p.storage.get('state').spent.count, 1)
 })
 
 // Guesses -------------------------------------------------------------------------------------------

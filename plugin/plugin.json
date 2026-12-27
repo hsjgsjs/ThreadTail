@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "recent-sessions",
   "displayName": "ThreadTail",
-  "version": "1.7.5",
+  "version": "1.8.0",
   "description": "New chats pick up recent project chats—no memory DB. Chinese-only semantics; history excerpts go to your light model (default) and matched history to the new chat’s model.",
   "license": "MIT",
   "extensions": {
@@ -164,8 +164,8 @@
             "zh-CN": "生成摘要"
           },
           "description": {
-            "en": "Send idle chat excerpts to the light model. Off disables both writing and using stored summaries and keywords. Existing data stays until cleared.",
-            "zh-CN": "闲置后把会话片段发给轻量模型。关闭后只用标题，旧摘要和关键词保留在本机，可单独清除。"
+            "en": "Send excerpts to the light model after idle time or on manual confirmation. Charges may apply. Off disables generation and use of stored summaries and keywords without deleting them.",
+            "zh-CN": "会话闲置后或手动确认时，将片段发给轻量模型，可能产生费用。关闭后只用标题，旧摘要和关键词保留在本机，可单独清除。"
           },
           "default": true
         },
@@ -211,8 +211,8 @@
             "zh-CN": "给多少个旧会话补写摘要"
           },
           "description": {
-            "en": "The latest ones of each project you tick. The others are kept by title.",
-            "zh-CN": "每个勾选的项目里最近的几个，其余只记标题。"
+            "en": "Automatic backfill per selected project. Set to 0 to handle earlier chats manually. New turns can still trigger automatic summaries.",
+            "zh-CN": "每个勾选项目自动补写的旧会话数量。设为 0 可手动补写旧会话，有新消息后仍会自动生成。"
           },
           "min": 0,
           "max": 100,
