@@ -194,8 +194,8 @@
             "zh-CN": "使用已有摘要"
           },
           "description": {
-            "en": "Include summaries in matching and hints.",
-            "zh-CN": "允许把摘要用于匹配并发给当前智能体。"
+            "en": "Use summaries for matching and include them in first-turn or [recall] hints.",
+            "zh-CN": "允许把摘要用于本地匹配，并在首句或 [回忆] 强匹配时附给当前模型。"
           },
           "default": true,
           "showWhen": {

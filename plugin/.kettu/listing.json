@@ -16,7 +16,7 @@
     },
     "zh-CN": {
       "name": "拾话狐 ThreadTail",
-      "description": "新会话自然衔接同项目近期对话，轻量低打扰，无需自建记忆库"
+      "description": "开场与中途自然衔接同项目近期对话，轻量低打扰，无需记忆库"
     }
   },
   "examples": {

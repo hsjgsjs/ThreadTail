@@ -25,7 +25,7 @@ node dev/title-recall.mjs
 node dev/recall.mjs all
 ```
 
-- `node --test` 在模拟宿主内检查项目边界、临时会话、脱敏、首句召回、摘要和设置变更。涉及日期时请分别在 `UTC`、`Asia/Shanghai`、`America/Los_Angeles` 时区运行。
+- `node --test` 在模拟宿主内检查项目边界、临时会话、脱敏、首句与中途召回、手动摘要、删除清理和设置变更。涉及日期时请分别在 `UTC`、`Asia/Shanghai`、`America/Los_Angeles` 时区运行。
 - `continuity.mjs` 会在续聊排序、静默或摘要隔离不符合预期时返回失败。其他基准用于观察取舍。修改召回逻辑时请同时报告命中、误提示和误附摘要。
 - `recall-notes.json` 存放与虚构题目对应的固定样例。评测时不生成新摘要，也不调用外部模型。
 - 安装了 TypeScript 的开发机还可以运行 `tsc -p jsconfig.json`。可选的 QuickJS 宿主测试需要在本机备好对应版本的 Kettu 源码和开发依赖，运行 `node dev/host-check.mjs <Kettu 源码目录> [Kettu 依赖目录]`。
