@@ -436,7 +436,139 @@ test('a kept line cannot pass for markup or a message of its own', async () => {
   assert.doesNotMatch(kept(plugin).a.summary, /[<>\n]/)
 })
 
-test('a session deleted in Kettu is dropped within the hour', async () => {
+// The project list is a hint. Only a per-ID lookup can confirm a missing session.
+const vanished = note('lost', '待清理的标题', '待清理的摘要', { words: '待清理的关键词' })
+const details = (p, id) => p.hook('view.data', { view: 'note', params: { id }, locale: 'zh-CN' })
+
+test('cleanup runs on the next ten-minute wake even after a recent legacy check, with summaries off', async () => {
+  const p = load([vanished, LOGIN], {
+    settings: { summarize: false }, storage: state([vanished, LOGIN], { checked: NOW, filled: ['shop'] }),
+    sessions: [session('a', LOGIN.title)],
+  })
+  await p.advance(9 * MINUTE)
+  assert.ok(kept(p).lost)
+  await p.advance(MINUTE)
+  assert.deepEqual(Object.keys(kept(p)), ['a'])
+  assert.doesNotMatch(JSON.stringify([...p.storage]), /待清理/)
+  assert.equal(p.questions.length, 0)
+})
+
+test('cleanup uses the existing list on every page open, preserving archived sessions and the budget', async () => {
+  let lists = 0, reads = 0
+  const s = session('lost', vanished.title)
+  const list = [s, session('a', LOGIN.title, { archived: true })]
+  const p = load([vanished, LOGIN], {
+    sessions: list, sessionsList: opts => { lists++; assert.ok(opts.includeArchived); return list },
+    sessionsRead: () => { reads++; throw Error('no history needed') },
+    storage: state([vanished, LOGIN], { spent: { day: '2026-12-26', count: 19 } }),
+  })
+  assert.match(JSON.stringify(await look(p)), /待清理的标题/)
+  // Replace the fake host record. The previous ID is gone from both list and get.
+  s.id = 'replacement'
+  assert.doesNotMatch(JSON.stringify(await look(p)), /待清理/)
+  assert.deepEqual(Object.keys(kept(p)), ['a'])
+  assert.equal(kept(p).a.summary, LOGIN.summary)
+  assert.doesNotMatch(JSON.stringify([...p.storage]), /待清理/)
+  assert.deepEqual([lists, reads, p.questions.length, p.storage.get('state').spent.count], [2, 0, 0, 19])
+})
+
+test('cleanup merges simultaneous page checks without caching the next check', async () => {
+  let calls = 0, release
+  const list = new Promise(resolve => { release = resolve })
+  const p = load([vanished], { sessions: [], sessionsList: () => { calls++; return list } })
+  const pages = [look(p), look(p)]
+  await settle(p)
+  assert.equal(calls, 1)
+  release([])
+  assert.doesNotMatch(JSON.stringify(await Promise.all(pages)), /待清理/)
+  await look(p)
+  assert.equal(calls, 2)
+})
+
+test('cleanup persists expired notes removed while opening the page even if the directory fails', async () => {
+  const p = load([{ ...vanished, at: NOW - 20 * DAY }, LOGIN], {
+    sessionsList: () => { throw Error('offline') },
+  })
+  const h = JSON.stringify(await look(p))
+  assert.match(h, /暂时无法核对/)
+  assert.doesNotMatch(h, /待清理/)
+  assert.deepEqual(Object.keys(kept(p)), ['a'])
+})
+
+test('cleanup checks every wake, keeps archived notes and handles a deletion after the first wake', async () => {
+  const s = session('lost', vanished.title)
+  const p = load([vanished, LOGIN], { sessions: [s, session('a', LOGIN.title, { archived: true })] })
+  await p.advance(10 * MINUTE)
+  assert.ok(kept(p).lost)
+  s.id = 'replacement'
+  await p.advance(10 * MINUTE)
+  assert.deepEqual(Object.keys(kept(p)), ['a'])
+  assert.equal(p.questions.length, 0)
+})
+
+test('cleanup on a stale detail link only checks that session and persists removal', async () => {
+  const p = load([vanished, LOGIN], { sessions: [], settings: { summarize: false } })
+  const stale = await details(p, 'lost')
+  assert.match(stale.title, /已经忘掉/)
+  assert.doesNotMatch(JSON.stringify(stale), /待清理/)
+  assert.deepEqual(Object.keys(kept(p)), ['a'])
+})
+
+test('cleanup verifies list overflow instead of treating an absent row as deletion', async () => {
+  const live = session('a', LOGIN.title)
+  const other = Array.from({ length: 202 }, (_, i) => session('s' + i, '其他会话', { projectKey: 'outside' }))
+  const p = load([vanished, LOGIN], { sessions: [...other, live] })
+  await look(p)
+  assert.deepEqual(Object.keys(kept(p)), ['a'])
+  assert.equal(kept(p).a.summary, LOGIN.summary)
+  assert.equal(p.questions.length, 0)
+})
+
+test('cleanup retains saved notes when the directory or individual metadata is temporarily unavailable', async () => {
+  const down = load([LOGIN], { sessionsList: () => { throw Error('host unavailable') } })
+  assert.match(JSON.stringify(await look(down)), /登录接口限流/)
+  assert.equal(kept(down).a.summary, LOGIN.summary)
+  for (const message of ['read timed out', 'No session data available', 'No session another-id']) {
+    const s = session('a', LOGIN.title)
+    const p = load([LOGIN], { sessions: [s], sessionsList: () => [], storage: state([LOGIN], { filled: ['shop'] }) })
+    Object.defineProperty(s, 'title', { get() { throw Error(message) } })
+    await look(p)
+    await p.advance(10 * MINUTE)
+    assert.equal(kept(p).a.summary, LOGIN.summary, message)
+  }
+})
+
+test('cleanup leaves a new turn alone when an older list request returns late', async () => {
+  let release, entered
+  const waiting = new Promise(resolve => { entered = resolve })
+  const list = new Promise(resolve => { release = resolve })
+  const p = load([vanished], { sessions: [], sessionsList: () => { entered(); return list } })
+  const opening = look(p)
+  await waiting
+  await p.emit('session.turnEnded', { session: session('lost', '新的轮次'), outcome: 'completed', durationMs: 1 })
+  release([])
+  assert.match(JSON.stringify(await opening), /新的轮次/)
+  assert.equal(kept(p).lost.title, '新的轮次')
+})
+
+test('cleanup during a paid rewrite cannot resurrect deleted text or refund the dispatched request', async () => {
+  let finish
+  const s = session('lost', vanished.title)
+  const p = load([vanished], { sessions: [s], turns: { lost: [turn(1, LONG, LONG)] },
+    modelsAsk: () => new Promise(resolve => { finish = resolve }) })
+  await click(p, single(await look(p), 'lost'), 'lost')
+  await settle(p)
+  assert.equal(p.questions.length, 1)
+  s.id = 'replacement'
+  await look(p)
+  finish('不应重新保存\nKeywords: 局部词')
+  await settle(p)
+  assert.deepEqual(kept(p), {})
+  assert.equal(p.storage.get('state').spent.count, 1)
+  assert.doesNotMatch(JSON.stringify([...p.storage]), /不应重新保存|待清理|局部词/)
+})
+
+test('a session deleted in Kettu is dropped at a scheduled check', async () => {
   const plugin = load([LOGIN, EXPORT], { sessions: [session('b', EXPORT.title)] })
   await plugin.advance(60 * MINUTE)
   assert.deepEqual(Object.keys(kept(plugin)), ['b'])
@@ -1025,7 +1157,7 @@ const sample = (ids, options = {}) => {
   const notes = ids.map((id, i) => note(id, id, '', {
     turn: 0, at: NOW - (i + 1) * MINUTE, project: id === 'busy' || id === 'b' ? 'blog' : 'shop',
   }))
-  const sessions = notes.filter(n => !n.id.startsWith('gone')).map(n => session(n.id, n.title, {
+  const sessions = notes.map(n => session(n.id, n.title, {
     projectKey: n.project, archived: n.id === 'archived', state: n.id === 'busy' ? 'running' : 'closed',
   }))
   const reads = []
@@ -1038,12 +1170,18 @@ const sample = (ids, options = {}) => {
     },
     modelsAsk: () => '生成成功', ...options,
   })
-  return { p, reads }
+  // Vanish after the offer was shown. Already deleted sessions disappear on opening the page.
+  const beforeRemoval = async () => {
+    const button = five(await look(p))
+    for (const s of sessions) if (s.id.startsWith('gone')) s.id = 'replacement-' + s.id
+    return button
+  }
+  return { p, reads, beforeRemoval }
 }
 
 test('five paid summaries replace a running session and two vanished records, without probing the sixth eligible one', async () => {
-  const { p, reads } = sample(['a', 'busy', 'b', 'gone1', 'gone2', 'c', 'd', 'e', 'f'])
-  const button = five(await look(p))
+  const { p, reads, beforeRemoval } = sample(['a', 'busy', 'b', 'gone1', 'gone2', 'c', 'd', 'e', 'f'])
+  const button = await beforeRemoval()
   assert.equal(reads.length, 0)
   await click(p, button)
   await settle(p)
@@ -1122,8 +1260,8 @@ test('when a paid answer is empty, ask before filling only the shortfall, with t
 })
 
 test('exhausting candidates explains the shortfall without retrying or billing invalid sessions', async () => {
-  const { p } = sample(['gone', 'archived', 'busy', 'tiny', 'temporary', 'a'])
-  await click(p, five(await look(p)))
+  const { p, beforeRemoval } = sample(['gone', 'archived', 'busy', 'tiny', 'temporary', 'a'])
+  await click(p, await beforeRemoval())
   await settle(p)
   const page = await look(p)
   assert.equal(p.questions.length, 1)
@@ -1134,8 +1272,8 @@ test('exhausting candidates explains the shortfall without retrying or billing i
 })
 
 test('when all candidates have disappeared the last report remains visible', async () => {
-  const { p } = sample(['gone1', 'gone2', 'gone3', 'gone4', 'gone5', 'gone6'])
-  await click(p, five(await look(p)))
+  const { p, beforeRemoval } = sample(['gone1', 'gone2', 'gone3', 'gone4', 'gone5', 'gone6'])
+  await click(p, await beforeRemoval())
   await settle(p)
   assert.equal(p.questions.length, 0)
   assert.deepEqual(kept(p), {})
@@ -1190,10 +1328,10 @@ test('five never substitutes a new or changed chat outside the confirmed snapsho
 
 test('stop while scanning the replacements leaves the rest untouched', async () => {
   const pending = []
-  const { p, reads } = sample(['gone', 'busy', 'a', 'b', 'c', 'd', 'e', 'f'], {
+  const { p, reads, beforeRemoval } = sample(['gone', 'busy', 'a', 'b', 'c', 'd', 'e', 'f'], {
     modelsAsk: () => new Promise(resolve => pending.push(resolve)),
   })
-  await click(p, five(await look(p)))
+  await click(p, await beforeRemoval())
   await settle(p)
   assert.equal(pending.length, 2)
   await click(p, stopBatch(await look(p)))

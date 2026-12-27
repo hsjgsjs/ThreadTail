@@ -49,6 +49,8 @@ Requires **Kettu 0.1.109** or later. No project is selected on first install, so
 2. **Automatic light-model summaries (on by default):** Saving your selection sends titles and redacted excerpts of recent idle chats in selected projects to Kettu’s configured light model (up to 5 per project and 30 requests/day by default), which may use an external provider and incur charges.
 3. **Prefer titles only (never send past chats to the light model)?** Turn off **Write summaries** in plugin settings before selecting projects. Only matched titles and IDs will be sent to the new chat’s model (though the agent may still read the original chat through Kettu if needed).
 
+When you delete a Kettu chat, ThreadTail checks for its removal on opening the plugin page or at the next background wake (normally every 10 minutes). Once confirmed, it removes the title, summary and keywords locally. Archived chats stay out of hints and their notes follow your retention settings. Cleanup uses no model calls.
+
 At any time, you can forget a single note, clear all generated summaries and keywords, or deselect a project to delete its notes. Requests already sent cannot be recalled.
 
 ## Manual summaries

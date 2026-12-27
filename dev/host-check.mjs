@@ -122,6 +122,50 @@ async function scenario(size, stress = false) {
       maxMs: round(Math.max(...times)), runs: times.length })
   } finally { vm.dispose() }
 }
+// A full inbox can hide old chats from the first page. Exercise real host
+// error propagation for a missing ID and an unrelated temporary failure.
+async function cleanup() {
+  const projects = { a: 'A', b: 'B', c: 'C' }
+  const notes = Array.from({ length: 300 }, (_, i) => ({
+    id: 'n' + i, title: 'Topic ' + i, summary: 'Summary ' + i, words: 'words ' + i,
+    project: 'abc'[Math.floor(i / 100)], at: Date.now() - i * 1000, turn: 1, dirty: false, tries: 0,
+  }))
+  const sessions = notes.map(n => ({ ...base, id: n.id, title: n.title, projectKey: n.project, archived: n.id === 'n225' }))
+  const stored = { projects, notes: Object.fromEntries(notes.map(n => [n.id, n])) }
+  let writes = 0, lists = 0, gets = 0
+  const errors = []
+  const vm = await PluginEnvironment.create({
+    engine, onCrash: reason => errors.push(reason),
+    log: (level, text) => { if (level !== 'info') errors.push(text) },
+    callHost(name, [key, value]) {
+      switch (name) {
+        case 'storage.get': return stored
+        case 'storage.set': writes++; stored.notes = value.notes; return null
+        case 'settings.get': return key === 'keepCount' ? 100 : settings[key]
+        case 'sessions.list': lists++; return { sessions: sessions.slice(0, 200) }
+        case 'sessions.get':
+          gets++
+          if (key === 'n240') throw Error('No session n240')
+          if (key === 'n241') throw Error('No session data available')
+          return sessions.find(s => s.id === key)
+        default: errors.push(name); throw Error(name)
+      }
+    },
+  }, source)
+  try {
+    const page = await vm.hook('view.data', { view: 'home', params: {}, locale: 'zh-CN' })
+    assert.deepEqual(page.errors, [])
+    assert.deepEqual(errors, [])
+    assert.ok(Array.isArray(page.answers[0].blocks))
+    assert.deepEqual([lists, gets, writes], [1, 100, 1])
+    assert.equal(Object.keys(stored.notes).length, 299)
+    assert.equal(stored.notes.n240, undefined)
+    assert.equal(stored.notes.n241.summary, 'Summary 241')
+    assert.equal(stored.notes.n225.summary, 'Summary 225')
+    console.log({ cleanup: 'passed', lists, gets, writes })
+  } finally { vm.dispose() }
+}
+await cleanup()
 await scenario(30)
 await scenario(100)
 await scenario(100, true)

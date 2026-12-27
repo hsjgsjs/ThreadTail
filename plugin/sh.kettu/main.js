@@ -62,7 +62,6 @@ const RARE = 0.1
  * @property {{ day: string, count: number }} spent
  * @property {Record<string, string>} projects The projects the user ticked: their names by key.
  * @property {string[]} filled The ticked projects whose earlier sessions were taken in.
- * @property {number} checked When it was last looked whether the sessions still exist.
  * @property {string} trouble Why the last summary failed; empty when it did not.
  */
 
@@ -84,7 +83,7 @@ function load() {
       /** @type {State} */
       const state = {
         notes: {}, seen: [], forgotten: [], excluded: [],
-        spent: { day: '', count: 0 }, projects: {}, filled: [], checked: 0, trouble: '',
+        spent: { day: '', count: 0 }, projects: {}, filled: [], trouble: '',
         .../** @type {Partial<State> | null} */ (kept),
       }
       // Previously stored results may predate the current redaction rules.
@@ -212,9 +211,11 @@ async function prune() {
     total += 1
     kept[note.id] = note
   }
+  const removed = total !== Object.keys(state.notes).length
   state.notes = kept
   state.seen = state.seen.slice(-500)
   state.forgotten = state.forgotten.slice(-500)
+  return removed
 }
 
 /** Use object identity as a generation token. A new turn, removal or re-import invalidates old work.
@@ -263,9 +264,17 @@ async function verify(state, note, attempt) {
     }
     return true
   } catch (error) {
-    const gone = /\bNo session\b/i.test(String(error))
+    // Only the host's missing-record error for this exact ID confirms removal.
+    const message = String(error).replace(/^(?:Error: )?(?:Host call "sessions\.get" failed: )?/, '')
+    const gone = message === `No session ${note.id}`
     if (attempt) attempt.reason = gone ? 'gone' : 'unreadable'
-    if (current(state, note) && gone) delete state.notes[note.id]
+    if (gone && current(state, note)) {
+      delete state.notes[note.id]
+      previous.delete(note)
+      vectors.delete(note)
+      // Outstanding confirmations may still hold this object until the next refresh.
+      note.title = note.summary = note.words = ''
+    }
     return false
   }
 }
@@ -275,11 +284,39 @@ async function batches(items, run) {
   for (let i = 0; i < items.length; i += 8) await Promise.all(items.slice(i, i + 8).map(run))
 }
 
-async function dropDeleted() {
-  const state = await load()
-  if (Date.now() - state.checked < 60 * MINUTE) return
-  state.checked = Date.now()
-  await batches(Object.values(state.notes), (note) => verify(state, note))
+// One inventory also serves the project chooser. A global list is capped at 200,
+// so an omitted ID needs individual confirmation, even if few entries came back.
+const directory = () => kettu.call('sessions.list', { limit: 200, includeArchived: true })
+
+/** @param {State} state */
+async function scanNotes(state) {
+  const snapshot = Object.values(state.notes)
+  const listed = await directory().catch(() => null)
+  if (!listed) return null
+  const byId = new Map(listed.sessions.map(s => [s.id, s]))
+  const uncertain = snapshot.filter(note => {
+    if (!current(state, note)) return false
+    const s = byId.get(note.id)
+    return !s || s.origin !== 'user' || keyOf(s) !== note.project ||
+      TEMPORARY.test(s.title ?? '') || tidy(s.title ?? '', TITLE_CHARS) !== note.title
+  })
+  let changed = false
+  await batches(uncertain, async note => {
+    const title = note.title
+    await verify(state, note)
+    if (state.notes[note.id] !== note || note.title !== title) changed = true
+  })
+  if (changed) await save()
+  return listed.sessions
+}
+
+// Page refreshes and a simultaneous wake share only the in-flight scan.
+/** @type {ReturnType<typeof scanNotes> | null} */
+let scanning = null
+/** @param {State} state */
+function checkNotes(state) {
+  scanning ??= scanNotes(state).finally(() => { scanning = null })
+  return scanning
 }
 
 /**
@@ -1585,7 +1622,8 @@ kettu.on('background.wake', async () => {
   waking = true
   try {
     await prune()
-    await dropDeleted()
+    const state = await load()
+    if (Object.keys(state.notes).length) await checkNotes(state)
     // Also for projects ticked in a version that did not do this.
     await fill()
     await save()
@@ -1597,16 +1635,16 @@ kettu.on('background.wake', async () => {
 
 // The plugin's page ---------------------------------------------------------------------------------
 
-/** The projects there are to tick, the latest used first, with those that are ticked. */
-async function projects() {
-  const { sessions } = await kettu.call('sessions.list', { limit: 200, includeArchived: true })
+/** The projects there are to tick, the latest used first, with those that are ticked.
+ * @param {State} state @param {import('../../vendor/plugin-api/index.d.ts').SessionInfo[]} sessions */
+function projects(state, sessions) {
   /** @type {Map<string, string>} */
   const found = new Map()
   for (const session of sessions) {
     const key = keyOf(session)
     if (!found.has(key)) found.set(key, session.projectName ?? '')
   }
-  for (const [key, name] of Object.entries((await load()).projects)) if (!found.has(key)) found.set(key, name)
+  for (const [key, name] of Object.entries(state.projects)) if (!found.has(key)) found.set(key, name)
   return found
 }
 
@@ -1779,10 +1817,20 @@ function whole(note, zh) {
 
 kettu.on('view.data', async ({ view, params, tables, locale }) => {
   const zh = locale.startsWith('zh')
-  if (view === 'note') return whole((await load()).notes[params?.id ?? ''], zh)
-  await prune()
   const state = await load()
-  const found = await projects()
+  if (view === 'note') {
+    const id = params?.id ?? ''
+    const note = state.notes[id]
+    if (note) {
+      const title = note.title
+      await verify(state, note)
+      if (state.notes[id] !== note || note.title !== title) await save()
+    }
+    return whole(state.notes[id], zh)
+  }
+  if (await prune()) await save()
+  const listed = await checkNotes(state)
+  const found = projects(state, listed ?? [])
   const notes = Object.values(state.notes).sort((a, b) => b.at - a.at)
   /** @type {import('../../vendor/plugin-api/index.d.ts').PageBlock[]} */
   const blocks = []
@@ -1795,6 +1843,8 @@ kettu.on('view.data', async ({ view, params, tables, locale }) => {
       ? { type: 'notice', tone: 'info', title, text: terms }
       : { type: 'disclosure', id: 'terms', title: zh ? '隐私说明' : 'Privacy', blocks: [{ type: 'text', text: terms }] },
   )
+  if (!listed) blocks.push({ type: 'notice', tone: 'warning', title: zh ? '暂时无法核对会话' : 'Sessions unavailable',
+    text: zh ? '已保留上次记录，稍后会自动重试。' : 'Saved notes are kept until Kettu can check them again.' })
   if (state.trouble) {
     const help = zh ? `若模型不可用，请检查「${MODEL_PATH.zh}」。` : `If the model is unavailable, check ${MODEL_PATH.en}.`
     blocks.push({ type: 'notice', tone: 'warning', title: zh ? '上次生成摘要失败，已保留原有内容' : 'Summary failed. Existing notes were kept.', text: `${state.trouble}\n${help}` })
@@ -1958,7 +2008,7 @@ kettu.on('view.action', async ({ action, row, values, locale }) => {
     vectors = new WeakMap()
     previous = new WeakMap()
     const wanted = Array.isArray(values?.on) ? values.on : []
-    const found = await projects()
+    const found = projects(state, (await directory()).sessions)
     state.projects = Object.fromEntries(
       wanted.filter((key) => found.has(key)).map((key) => [key, found.get(key) || (key === NO_PROJECT ? '' : key.slice(-24))]),
     )
