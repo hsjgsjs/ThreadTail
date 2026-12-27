@@ -1288,7 +1288,11 @@ async function summarize(note, run) {
   if (!enabled || !allowed()) return null
   const day = today()
   if (state.spent.day !== day) state.spent = { day, count: 0 }
-  if (state.spent.count >= limit) return null
+  // No await between reserving both counters and dispatch. Exceptions belong to this run only.
+  if (state.spent.count >= Math.floor(limit)) {
+    if (!run.manual || run.extraSent >= run.extraMax) return null
+    run.extraSent++
+  }
   state.spent.count += 1
   run.sent += 1
   const request = kettu.call('models.ask', {
@@ -1310,8 +1314,8 @@ async function summarize(note, run) {
   return { summary, words: summary === '' ? '' : tidy(words, WORDS_CHARS), turn, dull: summary === '' }
 }
 
-/** @typedef {{ notes: Note[], max: number, single: boolean }} Offer */
-/** @typedef {{ manual: boolean, single: boolean, max: number, done: number, total: number, sent: number, written: number, stopped: boolean, failed: boolean }} Round */
+/** @typedef {{ notes: Note[], max: number, extra: number, single: boolean }} Offer */
+/** @typedef {{ manual: boolean, single: boolean, max: number, extraMax: number, extraSent: number, done: number, total: number, sent: number, written: number, stopped: boolean, failed: boolean }} Round */
 
 // Buttons carry opaque, single-use IDs. Only an in-memory snapshot can authorize a manual run.
 /** @type {Map<string, Offer>} */
@@ -1392,6 +1396,7 @@ async function writeDue(most, offer) {
       /** @type {Round} */
       const run = {
         manual: !!offer, single: offer?.single ?? false, max: offer?.max ?? most,
+        extraMax: offer?.extra ?? 0, extraSent: 0,
         done: 0, total: offer?.notes.length ?? 0, sent: 0, written: 0, stopped: false, failed: false,
       }
       writing = run
@@ -1399,7 +1404,7 @@ async function writeDue(most, offer) {
       const limit = await number('dailyLimit', 30)
       const day = today()
       if (state.spent.day !== day) state.spent = { day, count: 0 }
-      run.max = Math.min(run.max, Math.max(0, limit - state.spent.count))
+      run.max = Math.min(run.max, Math.max(0, Math.floor(limit) - state.spent.count) + run.extraMax)
       const queue = offer ? offer.notes : (await due()).slice(0, run.max)
       run.total = queue.length
       if (queue.length) {
@@ -1499,31 +1504,50 @@ function missing(note) {
 
 /** Bind the count and the exact notes to Kettu's confirmation, not to the next page refresh.
  * @param {Note[]} notes @param {number} left @param {boolean} zh
- * @param {'single'|'trial'|'all'|'project'} scope
+ * @param {'single'|'trial'|'all'|'project'} scope @param {number} [max]
  * @returns {import('../../vendor/plugin-api/index.d.ts').ViewAction} */
-function manualButton(notes, left, zh, scope) {
+function manualButton(notes, left, zh, scope, max = notes.length) {
   const single = scope === 'single'
   const n = notes.length
-  const max = Math.min(n, left)
-  const label = single
+  const extra = Math.max(0, max - left)
+  const base = single
     ? notes[0].summary ? (zh ? '重新生成摘要' : 'Regenerate summary') : (zh ? '立即生成摘要' : 'Summarize now')
     : scope === 'trial' ? (zh ? `先补最近 ${n} 个` : `Try latest ${n}`)
-    : scope === 'project' ? (zh ? `补齐本项目（${n} 个）` : `Fill gaps in this project (${n})`)
-    : zh ? `补齐缺失摘要（${n} 个）` : `Fill missing summaries (${n})`
-  if (!left) return { id: 'quotaReached', label, disabled: true }
+    : scope === 'project' ? (zh ? '补齐本项目' : 'Fill project gaps')
+    : zh ? '补齐缺失摘要' : 'Fill missing summaries'
+  const count = single || scope === 'trial' ? ''
+    : max < n ? (zh ? `（限额内最多 ${max} 次）` : ` (up to ${max} within limit)`)
+    : zh ? `（${n} 个）` : ` (${n})`
+  const label = base + count + (extra ? (zh ? ` · 超额最多 ${extra} 次` : ` · up to ${extra} over limit`) : '')
   const id = `manual.${Date.now()}.${++offerId}`
-  offers.set(id, { notes, max, single })
+  offers.set(id, { notes, max, extra, single })
   const target = single ? (zh ? '仅此会话' : 'This session only')
     : scope === 'project' ? (zh ? `本项目 ${n} 个会话` : `${n} sessions in this project`)
-    : zh ? `已勾选项目中最近 ${n} 个缺少摘要的会话` : `Latest ${n} missing summaries across selected projects`
+    : zh ? `已勾选项目中最近 ${n} 个缺少摘要的会话` : `Latest ${n} gaps across selected projects`
+  const cost = extra
+    ? zh ? `本批最多 ${max} 次请求，限额内 ${left} 次，超额最多 ${extra} 次。仅本批可超额，每日上限不变。`
+      : `Up to ${max} requests: ${left} within quota, up to ${extra} over the daily limit. This batch only. Your limit stays unchanged.`
+    : zh ? `本批最多 ${max} 次请求，今日剩余 ${left} 次。` : `Up to ${max} requests, ${left} left today.`
   return {
     id, label,
     // Billable calls cannot be undone. Kettu confirms destructive actions before delivery.
     destructive: true,
     confirm: zh
-      ? `${target}，本批最多 ${max} 次请求，今日剩余 ${left} 次。将把标题和脱敏后的对话片段发给轻量模型，可能消耗大量额度并产生费用。已发出的请求无法撤回。确定继续？`
-      : `${target}. Up to ${max} requests, ${left} left today. Titles and redacted excerpts go to the light model. This may use substantial quota and incur charges. Sent requests cannot be recalled. Continue?`,
+      ? `${target}。${cost}将把标题和脱敏片段发给轻量模型，可能消耗大量额度并产生费用。已发出的请求无法撤回。确定继续？`
+      : `${target}. ${cost} Titles and redacted excerpts go to the light model. This may incur substantial charges. Sent requests cannot be recalled. Continue?`,
   }
+}
+
+/** Keep an in-budget choice when the daily allowance covers only part of a batch.
+ * @param {Note[]} notes @param {number} left @param {boolean} zh @param {'all'|'project'} scope */
+function batchButtons(notes, left, zh, scope) {
+  const actions = []
+  if (left > 0) actions.push(manualButton(notes, left, zh, scope, Math.min(left, notes.length)))
+  if (scope === 'all' && notes.length > 5 && left !== 5) {
+    actions.push(manualButton(notes.slice(0, 5), left, zh, 'trial'))
+  }
+  if (notes.length > left) actions.push(manualButton(notes, left, zh, scope))
+  return actions
 }
 
 const PER_PAGE = 10
@@ -1569,7 +1593,7 @@ function shelf(id, title, notes, tables, zh, left, multiple) {
         })),
         ...(pages > 1 ? { paging: { page, pages, total: notes.length } } : {}),
       },
-      ...(left !== null && gaps.length ? [{ type: /** @type {const} */ ('buttons'), actions: [manualButton(gaps, left, zh, 'project')] }] : []),
+      ...(left !== null && gaps.length ? [{ type: /** @type {const} */ ('buttons'), actions: batchButtons(gaps, left, zh, 'project') }] : []),
     ],
   }
 }
@@ -1646,34 +1670,33 @@ kettu.on('view.data', async ({ view, params, tables, locale }) => {
     const run = writing
     const label = run.stopped || run.failed ? (zh ? '正在等待已发出的请求结束' : 'Waiting for requests already sent')
       : zh ? `正在写摘要，已请求 ${run.sent} 次` : `Writing summaries · ${run.sent} requests sent`
-    blocks.push({ type: 'progress', label, done: run.done, total: Math.max(1, run.total) })
+    const extra = run.extraSent ? (zh ? `，其中超额 ${run.extraSent} 次` : ` · ${run.extraSent} over limit`) : ''
+    blocks.push({ type: 'progress', label: label + extra, done: run.done, total: Math.max(1, run.total) })
     if (run.manual && !run.stopped && !run.failed) blocks.push({ type: 'buttons', actions: [
       { id: 'stopManual', label: zh ? '停止本批' : 'Stop this batch' },
     ] })
   } else if (enabled && notes.length) {
     if (lastManual) {
-      const { stopped, done, total, written, sent } = lastManual
+      const { stopped, done, total, written, sent, extraSent } = lastManual
+      const extra = lastManual.extraMax ? (zh ? `，其中超额 ${extraSent} 次` : ` (${extraSent} over limit)`) : ''
       blocks.push({ type: 'text', text: zh
-        ? `上次手动处理${stopped ? '已停止' : ''}，已检查 ${done}/${total} 个会话，请求 ${sent} 次，生成 ${written} 份摘要。`
-        : `Last manual batch${stopped ? ' stopped' : ''} · ${done}/${total} checked, ${sent} requests, ${written} summaries.` })
+        ? `上次手动处理${stopped ? '已停止' : ''}，已检查 ${done}/${total} 个会话，请求 ${sent} 次${extra}，生成 ${written} 份摘要。`
+        : `Last manual batch${stopped ? ' stopped' : ''} · ${done}/${total} checked, ${sent} requests${extra}, ${written} summaries.` })
     }
     if (!left) {
       const waiting = (await due()).length
       const next = waiting ? (zh ? `；还有 ${waiting} 个明天继续自动处理。` : ` ${waiting} automatic summaries wait for tomorrow.`) : (zh ? '。' : '')
       blocks.push({
         type: 'notice', tone: 'info',
-        text: zh ? `今天已请求 ${spent} 次，已达每日上限${next}手动生成也计入上限。可等明天再试，或在设置中调整「每天最多请求摘要」。调高后自动处理也可能产生额外费用。`
-          : `Daily limit reached (${spent} requests).${next} Manual summaries share this limit. Try tomorrow or adjust “Daily summary requests” in settings. Raising it can also increase automatic charges.`,
-        ...(gaps.length ? { actions: [manualButton(gaps, 0, zh, 'all')] } : {}),
+        text: zh ? `今天已请求 ${spent} 次，已达每日上限${next}自动摘要已暂停。手动生成可确认超额，仅本批有效，不会调高每日上限。`
+          : `Daily limit reached (${spent} requests).${next} Automatic summaries are paused. You can confirm extra requests for one manual batch without raising the daily limit.`,
       })
-    } else if (gaps.length) {
+    }
+    if (gaps.length) {
       blocks.push({ type: 'text', text: zh
-        ? '手动补齐仅处理已勾选项目中缺少摘要的会话，按最近活动排序，无需等待 15 分钟。跳过进行中的会话。展开项目可单独生成或重写。'
+        ? '按最近活动顺序补齐已勾选项目的缺失摘要，无需等待 15 分钟。跳过进行中的会话。展开项目可单独生成或重写。'
         : 'Fill gaps newest first across selected projects, without the 15-minute wait. Active sessions are skipped. Expand a project to generate or rewrite one summary.' })
-      blocks.push({ type: 'buttons', actions: [
-        manualButton(gaps, left, zh, 'all'),
-        ...(Math.min(left, gaps.length) > 5 ? [manualButton(gaps.slice(0, 5), left, zh, 'trial')] : []),
-      ] })
+      blocks.push({ type: 'buttons', actions: batchButtons(gaps, left, zh, 'all') })
     }
   }
   if (notes.length > 0) {
@@ -1722,7 +1745,8 @@ kettu.on('view.action', async ({ action, row, values, locale }) => {
     if (!offer || writing || (offer.single && row !== offer.notes[0].id)) return stale
     await prune()
     const [enabled, limit] = await Promise.all([on('summarize', true), number('dailyLimit', 30)])
-    if (offers.get(action) !== offer || writing || !enabled || (state.spent.day === today() && state.spent.count >= limit)) return stale
+    const left = Math.max(0, Math.floor(limit) - (state.spent.day === today() ? state.spent.count : 0))
+    if (offers.get(action) !== offer || writing || !enabled || offer.max > left + offer.extra) return stale
     if (offer.notes.some(note => !current(state, note) || (!offer.single && !missing(note)))) return stale
     offers.clear()
     writeNow(offer)

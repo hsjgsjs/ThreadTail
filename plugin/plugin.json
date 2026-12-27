@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "recent-sessions",
   "displayName": "ThreadTail",
-  "version": "1.8.0",
+  "version": "1.8.1",
   "description": "New chats pick up recent project chats—no memory DB. Chinese-only semantics; history excerpts go to your light model (default) and matched history to the new chat’s model.",
   "license": "MIT",
   "extensions": {
@@ -232,6 +232,10 @@
           "title": {
             "en": "Daily summary requests",
             "zh-CN": "每天最多请求摘要"
+          },
+          "description": {
+            "en": "All requests count toward this limit. Automatic summaries stop at the limit. You can approve extra requests for one manual batch. Charges may apply.",
+            "zh-CN": "自动和手动请求都会计数。到达上限后自动摘要暂停，手动摘要可以确认本批超额，可能产生额外费用。"
           },
           "min": 1,
           "max": 200,
