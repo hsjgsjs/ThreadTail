@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "recent-sessions",
   "displayName": "ThreadTail",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "description": "New chats pick up recent project chats—no memory DB. Chinese-only semantics; history excerpts go to your light model (default) and matched history to the new chat’s model.",
   "license": "MIT",
   "extensions": {

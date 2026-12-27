@@ -1017,6 +1017,195 @@ test('both locales identify excess cost before billing even at the maximum retai
   assert.equal(p.questions.length, 0)
 })
 
+// A target of five means five results, even when the first five contain stale records.
+const five = blocks => blocks.flatMap(b => b.actions ?? []).find(a => a.label.includes('最近 5 个'))
+const report = blocks => blocks.find(b => b.text?.includes('上次手动处理'))?.text ?? ''
+const topUp = blocks => blocks.flatMap(b => b.actions ?? []).find(a => a.label.startsWith('再补 '))
+const sample = (ids, options = {}) => {
+  const notes = ids.map((id, i) => note(id, id, '', {
+    turn: 0, at: NOW - (i + 1) * MINUTE, project: id === 'busy' || id === 'b' ? 'blog' : 'shop',
+  }))
+  const sessions = notes.filter(n => !n.id.startsWith('gone')).map(n => session(n.id, n.title, {
+    projectKey: n.project, archived: n.id === 'archived', state: n.id === 'busy' ? 'running' : 'closed',
+  }))
+  const reads = []
+  const p = load(notes, {
+    sessions, storage: state(notes, { spent: { day: '2026-12-26', count: 30 } }),
+    sessionsRead: ({ id }) => {
+      reads.push(id)
+      const text = id === 'temporary' ? '[临时] ' + LONG : id === 'tiny' ? '你好' : LONG
+      return { turns: id === 'empty' ? [] : [turn(1, text, id === 'tiny' ? '你好' : LONG)], moreBefore: null }
+    },
+    modelsAsk: () => '生成成功', ...options,
+  })
+  return { p, reads }
+}
+
+test('five paid summaries replace a running session and two vanished records, without probing the sixth eligible one', async () => {
+  const { p, reads } = sample(['a', 'busy', 'b', 'gone1', 'gone2', 'c', 'd', 'e', 'f'])
+  const button = five(await look(p))
+  assert.equal(reads.length, 0)
+  await click(p, button)
+  await settle(p)
+  assert.equal(summed(p), 5)
+  assert.deepEqual(reads.sort(), ['a', 'b', 'c', 'd', 'e'])
+  assert.equal(p.questions.length, 5)
+  assert.equal(p.storage.get('state').spent.count, 35)
+  assert.equal(kept(p).gone1, undefined)
+  assert.equal(kept(p).gone2, undefined)
+  assert.equal(kept(p).busy.summary, '')
+  assert.match(button.confirm, /顺延.*最多 5 次.*超额最多 5 次/)
+  const output = report(await look(p))
+  assert.match(output, /已检查 8 个.*生成 5 份/)
+  assert.match(output, /进行中 1/)
+  assert.match(output, /找不到会话 2/)
+})
+
+test('five skips archived, temporary, empty and short chats before using any of the five paid slots', async () => {
+  const { p, reads } = sample(['archived', 'temporary', 'empty', 'tiny', 'a', 'b', 'c', 'd', 'e', 'f'])
+  await click(p, five(await look(p)))
+  await settle(p)
+  assert.equal(p.questions.length, 5)
+  assert.equal(summed(p), 5)
+  assert.ok(!reads.includes('archived') && !reads.includes('f'))
+  assert.equal(kept(p).temporary, undefined)
+  assert.equal(kept(p).e.summary, '生成成功')
+  assert.equal(kept(p).f.summary, '')
+})
+
+test('a slow newest chat keeps its place while the second worker searches for the other four', async () => {
+  let release
+  const gate = new Promise(resolve => { release = resolve })
+  const seen = []
+  const { p } = sample(['slow', 'a', 'busy', 'b', 'c', 'd', 'e', 'f'], {
+    sessionsRead: async ({ id }) => {
+      seen.push(id)
+      if (id === 'slow') await gate
+      return { turns: [turn(1, LONG, LONG)], moreBefore: null }
+    },
+  })
+  await click(p, five(await look(p)))
+  await settle(p)
+  const bar = (await look(p)).find(b => b.type === 'progress')
+  assert.deepEqual([bar.done, bar.total], [4, 5])
+  assert.equal(p.questions.length, 4)
+  assert.ok(!seen.includes('e'))
+  release()
+  await settle(p)
+  assert.equal(kept(p).slow.summary, '生成成功')
+  assert.equal(kept(p).e.summary, '')
+  assert.equal(p.questions.length, 5)
+})
+
+test('when a paid answer is empty, ask before filling only the shortfall, with the sixth chat still available', async () => {
+  let calls = 0
+  const { p, reads } = sample(['a', 'b', 'c', 'd', 'e', 'f'], { modelsAsk: () => ++calls === 1 ? '-' : '有效摘要' })
+  const trial = five(await look(p))
+  await click(p, trial)
+  await settle(p)
+  const firstReport = await look(p)
+  assert.equal(p.questions.length, 5)
+  assert.equal(summed(p), 4)
+  assert.match(report(firstReport), /模型未返回有效摘要 1/)
+  assert.deepEqual(reads.sort(), ['a', 'b', 'c', 'd', 'e'])
+  const more = topUp(firstReport)
+  assert.match(more.label, /再补 1 个/)
+  assert.ok(more.destructive)
+  assert.match(more.confirm, /最多 1 次.*超额最多 1 次/)
+  await click(p, more)
+  await settle(p)
+  assert.equal(p.questions.length, 6)
+  assert.equal(kept(p).f.summary, '有效摘要')
+  assert.equal(summed(p), 5)
+  assert.ok((await click(p, more)).error)
+  assert.equal(topUp(await look(p)), undefined)
+})
+
+test('exhausting candidates explains the shortfall without retrying or billing invalid sessions', async () => {
+  const { p } = sample(['gone', 'archived', 'busy', 'tiny', 'temporary', 'a'])
+  await click(p, five(await look(p)))
+  await settle(p)
+  const page = await look(p)
+  assert.equal(p.questions.length, 1)
+  assert.match(report(page), /生成 1 份摘要.*目标 5 份/)
+  assert.match(JSON.stringify(page), /还差 4 份/)
+  assert.equal(topUp(page), undefined)
+  assert.equal(p.storage.get('state').spent.count, 31)
+})
+
+test('when all candidates have disappeared the last report remains visible', async () => {
+  const { p } = sample(['gone1', 'gone2', 'gone3', 'gone4', 'gone5', 'gone6'])
+  await click(p, five(await look(p)))
+  await settle(p)
+  assert.equal(p.questions.length, 0)
+  assert.deepEqual(kept(p), {})
+  assert.match(report(await look(p)), /找不到会话 6/)
+})
+
+test('a read failure or unavailable first turn gives the next eligible chat its slot', async () => {
+  const { p } = sample(['broken', 'incomplete', 'a', 'b', 'c', 'd', 'e', 'f'], {
+    sessionsRead: ({ id }) => {
+      if (id === 'broken') throw Error('temporary storage problem')
+      return { turns: [turn(id === 'incomplete' ? 3 : 1, LONG, LONG)], moreBefore: null }
+    },
+  })
+  await click(p, five(await look(p)))
+  await settle(p)
+  assert.equal(p.questions.length, 5)
+  assert.equal(kept(p).e.summary, '生成成功')
+  assert.equal(kept(p).broken.summary, '')
+  assert.equal(kept(p).incomplete.summary, '')
+  assert.match(report(await look(p)), /无法完整读取 2/)
+})
+
+test('a restored summary counts toward five without spending an extra request or writing a sixth', async () => {
+  const ids = ['a', 'b', 'c', 'd', 'e', 'f', 'g']
+  const notes = [LOGIN, ...ids.slice(1).map(id => note(id, id, '', { turn: 0 }))]
+  const turns = Object.fromEntries(ids.map(id => [id, [turn(1, LONG, LONG)]]))
+  turns.a.push(turn(2, '好的，谢谢！', '不客气。'))
+  const p = load(notes, { turns, settings: { dailyLimit: 5 }, modelsAsk: () => '新摘要' })
+  await p.emit('session.turnEnded', { session: session('a', LOGIN.title), outcome: 'completed', durationMs: 1 })
+  const button = five(await look(p))
+  assert.doesNotMatch(button.label, /超额/)
+  await click(p, button)
+  await settle(p)
+  assert.equal(summed(p), 5)
+  assert.equal(kept(p).a.summary, LOGIN.summary)
+  assert.equal(kept(p).f.summary, '')
+  assert.equal(p.questions.length, 4)
+  assert.equal(topUp(await look(p)), undefined)
+})
+
+test('five never substitutes a new or changed chat outside the confirmed snapshot', async () => {
+  const { p, reads } = sample(['a', 'b', 'c', 'd', 'e', 'f', 'g'])
+  const old = five(await look(p))
+  for (const id of ['a', 'new']) await p.emit('session.turnEnded', { session: session(id, id), outcome: 'completed', durationMs: 1 })
+  await click(p, old)
+  await settle(p)
+  assert.deepEqual(reads.sort(), ['b', 'c', 'd', 'e', 'f'])
+  assert.equal(kept(p).a.summary, '')
+  assert.equal(kept(p).new.summary, '')
+  assert.equal(p.questions.length, 5)
+})
+
+test('stop while scanning the replacements leaves the rest untouched', async () => {
+  const pending = []
+  const { p, reads } = sample(['gone', 'busy', 'a', 'b', 'c', 'd', 'e', 'f'], {
+    modelsAsk: () => new Promise(resolve => pending.push(resolve)),
+  })
+  await click(p, five(await look(p)))
+  await settle(p)
+  assert.equal(pending.length, 2)
+  await click(p, stopBatch(await look(p)))
+  pending.forEach(resolve => resolve('结果'))
+  await settle(p)
+  assert.deepEqual(reads.sort(), ['a', 'b'])
+  assert.equal(p.questions.length, 2)
+  const page = await look(p)
+  assert.match(report(page), /已停止/)
+  assert.equal(topUp(page), undefined)
+})
+
 // Guesses -------------------------------------------------------------------------------------------
 
 const latestFour = () => ['甲', '乙', '丙', '丁'].map((n, i) => note(n, `${n}的事`, '', { at: NOW - i * MINUTE }))
