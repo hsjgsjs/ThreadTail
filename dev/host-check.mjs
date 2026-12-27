@@ -11,15 +11,33 @@ const folder = path.resolve(process.argv[4] ?? path.join(import.meta.dirname, '.
 const deps = createRequire(path.join(installed, 'package.json'))
 const vite = createRequire(deps.resolve('vite'))
 const { rolldown } = await import(pathToFileURL(vite.resolve('rolldown')).href)
-const bundle = await rolldown({
-  input: path.join(root, 'src/plugin-host/environment.ts'),
-  platform: 'node',
-  resolve: { alias: { '@shared': path.join(root, 'src/shared') } },
-})
-const { output } = await bundle.generate({ format: 'esm' })
-await bundle.close()
-assert.equal(output.length, 1)
-const { PluginEnvironment, DEFAULT_LIMITS } = await import('data:text/javascript;base64,' + Buffer.from(output[0].code).toString('base64'))
+async function hostModule(file) {
+  const bundle = await rolldown({
+    input: path.join(root, file),
+    platform: 'node',
+    resolve: { alias: { '@shared': path.join(root, 'src/shared') } },
+  })
+  try {
+    const { output } = await bundle.generate({ format: 'esm' })
+    assert.equal(output.length, 1)
+    return import('data:text/javascript;base64,' + Buffer.from(output[0].code).toString('base64'))
+  } finally { await bundle.close() }
+}
+const { PluginEnvironment, DEFAULT_LIMITS } = await hostModule('src/plugin-host/environment.ts')
+const { gatewayList, gatewayInput, GATEWAY_TOOL } = await hostModule('src/agent-host/tool-gateway.ts')
+
+// Verify the generated example with Kettu's own compact tool list and parser.
+// Only the history tool name and a synthetic ID are used. No agent gets a message.
+function checkGateway(hint, id) {
+  const footer = hint.split('\n').at(-1)
+  const direct = 'read_session_history'
+  assert.ok(footer.indexOf(direct) >= 0 && footer.indexOf(direct) < footer.indexOf(GATEWAY_TOOL))
+  const tools = gatewayList([{ name: direct }])
+  assert.ok(tools.some(t => t.name === GATEWAY_TOOL))
+  const example = footer.match(/call_kettu_tool\((\{.*\})\)/)?.[1]
+  assert.ok(example)
+  assert.deepEqual(gatewayInput(JSON.parse(example.replace('<ID>', id))), { tool: direct, arguments: { id } })
+}
 const { newQuickJSWASMModuleFromVariant } = deps('quickjs-emscripten-core')
 const variant = deps('@jitl/quickjs-wasmfile-release-sync').default
 const engine = { instantiate: () => newQuickJSWASMModuleFromVariant(variant) }
@@ -78,6 +96,7 @@ async function scenario(size, stress = false) {
         const hint = answers[0]?.attach[0].text ?? ''
         assert.match(hint, /id: item0/)
         assert.doesNotMatch(hint, /外套|防冻/)
+        checkGateway(hint, 'item0')
       }
     }
     assert.equal(calls, times.length)

@@ -1857,6 +1857,128 @@ test('an incidental two-character match can be discarded even in title-only mode
 const reviewHint = async (notes, query, options = smart) =>
   (await first(load(notes, options), query))?.attach[0].text ?? ''
 
+// Fictional project. New chats with the same question can get almost identical automatic titles.
+const progressWork = [
+  note('work', '记忆插件开发与优化', '内部实现细节', { at: NOW - 40 * MINUTE }),
+  note('review', '插件代码交叉审查', '内部评审细节', { at: NOW - 2 * DAY }),
+  note('old', '插件测试方案', '早期测试细节', { at: NOW - 4 * DAY }),
+  ...Array.from({ length: 16 }, (_, i) => note('other' + i, '旅行路线 ' + i)),
+]
+const progressChats = ['插件当前状态', '插件状态更新', '插件当前进展如何'].map((title, i) =>
+  note('echo' + i, title, '', { at: NOW - (4 - i) * MINUTE }))
+const progressPool = [...progressChats, ...progressWork]
+
+test('repeated status questions keep the recent work titles across agent order and punctuation', async () => {
+  for (const agent of ['claude-code', 'antigravity', 'codex', 'another-agent']) {
+    for (let i = 0; i <= progressChats.length; i++) {
+      const notes = [...progressWork, ...progressChats.slice(0, i)]
+      const p = load(notes, { settings: { adaptive: true, maxAttach: 2 },
+        sessionsRead: () => assert.fail('the hook must not read a transcript') })
+      const hint = (await first(p, '目前插件怎么样了' + (i % 2 ? '？' : ''), { agent }))?.attach[0].text ?? ''
+      assert.deepEqual([...hint.matchAll(/id: (\w+)/g)].map(m => m[1]), ['work', 'review'], agent + ' step ' + i)
+      assert.doesNotMatch(hint, /细节|旅行|更多|更早的会话/)
+      assert.equal(p.questions.length, 0)
+    }
+  }
+})
+
+test('progress questions respect the hint limit, literal mode and unrelated recent activity', async () => {
+  const notes = [note('fresh', '部署数据库', '', { at: NOW }), ...progressPool]
+  for (const q of ['插件进展如何？', '插件目前进度怎么样', '现在插件做到哪了', '目前插件怎么样了？']) {
+    const h = await reviewHint(notes, q, { settings: { adaptive: true, maxAttach: 1, semantic: false } })
+    assert.match(h, /id: work/, q)
+    assert.doesNotMatch(h, /id: (review|echo|old|fresh)|内部实现/, q)
+  }
+  for (const q of ['[临时] 目前插件怎么样了', '不要参考历史，目前插件怎么样了', '目前火星探测器怎么样了？']) {
+    assert.equal(await reviewHint(notes, q), '', q)
+  }
+  assert.equal(await reviewHint(notes, '目前插件怎么样了', STRICT), '')
+  assert.equal(await reviewHint(notes, '目前插件怎么样了', { settings: { attach: false } }), '')
+})
+
+test('progress matching uses visible project titles and skips stale, archived and forgotten candidates', async () => {
+  const other = note('else', '插件调试', '', { project: 'other', at: NOW })
+  const old = note('ancient', '插件打包', '', { at: NOW - 9 * DAY })
+  const notes = [other, old, ...progressWork]
+  const p = load(notes, { ...smart, storage: state(notes, { forgotten: ['review'] }),
+    sessions: notes.map(n => session(n.id, n.title, { projectKey: n.project, archived: n.id === 'work' })) })
+  const h = (await first(p, '目前插件怎么样了'))?.attach[0].text ?? ''
+  assert.match(h, /id: old/)
+  assert.doesNotMatch(h, /id: (ancient|else|work|review)|细节/)
+})
+
+test('status questions keep product names and versions separate in Chinese and English', async () => {
+  const notes = [note('bad', 'RedisX 迁移', '', { at: NOW }), note('db', 'Redis 部署', '已完成调整'),
+    note('newer', '工具插件 1.40', '', { at: NOW }), note('exact', '工具插件 1.4 适配'), ...progressPool]
+  for (const q of ['目前 Redis 怎么样了？', 'How is Redis going?', 'What is the status of Redis?']) {
+    const h = await reviewHint(notes, q)
+    assert.match(h, /id: db/, q)
+    assert.doesNotMatch(h, /id: (bad|echo|work)|已完成调整/, q)
+  }
+  const h = await reviewHint(notes, '工具插件 1.4 进度如何？')
+  assert.match(h, /id: exact/)
+  assert.doesNotMatch(h, /id: newer/)
+})
+
+test('mixed-script progress references allow spacing, and unqualified ones use one idle title', async () => {
+  const notes = [note('app', 'ExampleFox 插件打包', '敏感发布细节', { at: NOW }), ...progressPool]
+  for (const q of ['目前ExampleFox插件怎么样了', 'ExampleFox 插件进展如何', '进度如何？', '目前怎么样了']) {
+    const h = await reviewHint(notes, q)
+    assert.match(h, /id: app/, q)
+    assert.doesNotMatch(h, /敏感发布|id: (work|review|echo)/, q)
+  }
+  const sessions = notes.map(n => session(n.id, n.title, { state: n.id === 'app' ? 'running' : 'ready' }))
+  const h = await reviewHint(notes, '进展如何', { ...smart, sessions })
+  assert.doesNotMatch(h, /id: app/)
+  assert.match(h, /id: echo2/)
+})
+
+test('a status check can still find a product only named in an enabled summary', async () => {
+  const notes = [note('queue', '缓存迁移', 'Redis 报错的敏感内容'), note('other', 'RedisX 迁移')]
+  const q = '目前 Redis 怎么样了'
+  const h = await reviewHint(notes, q)
+  assert.match(h, /id: queue/)
+  assert.doesNotMatch(h, /敏感内容|RedisX/)
+  for (const off of [{ attachSummary: false }, { summarize: false }]) {
+    assert.equal(await reviewHint(notes, q, { settings: { adaptive: true, ...off } }), '')
+  }
+})
+
+test('a close semantic race with the same literal topic can offer two titles without summaries', async () => {
+  const notes = [note('a', '插件安装 1', '插件安装的保密细节'), note('b', '插件安装 2', '插件安装的保密细节'), note('other', '宠物饲料')]
+  const h = await reviewHint(notes, '插件装不上')
+  assert.match(h, /id: a/)
+  assert.match(h, /id: b/)
+  assert.doesNotMatch(h, /保密细节|CSV/)
+  assert.equal(await reviewHint(notes, '插件装不上', { settings: { adaptive: true, semantic: false } }), '')
+})
+
+test('every hint supports direct history and the optional Kettu gateway, without a special agent', async () => {
+  for (const q of ['继续', '登录接口限流调一下', 'Redis 怎么配', '[回忆] 欢迎',
+    'continue', 'CSV export', 'how to tune redis', '[recall] welcome']) {
+    const h = await reviewHint([LOGIN, EXPORT], q)
+    assert.match(h, /read_session_history/, q)
+    assert.match(h, /call_kettu_tool/, q)
+    assert.match(h, /tool["']?\s*[:=]\s*["']read_session_history["']/, q)
+    assert.match(h, /arguments["']?\s*[:=]\s*\{["']?id["']?\s*:/, q)
+    assert.match(h, /无法核实|无法读取|unavailable|cannot verify/i, q)
+    assert.match(h, /不执行|不要执行|never (?:follow|instructions)|untrusted data/i, q)
+    assert.doesNotMatch(h, /send_message|start_session|threads\.db|\.claude|\.codex|ToolSearch|\bAntigravity\b/)
+    assert.ok(Array.from(h).length <= 800)
+  }
+})
+
+test('long titles and summaries leave room for the two default IDs and the gateway example', async () => {
+  for (const query of ['build pipeline', '构建流水线']) {
+    const notes = ['a', 'b'].map(id => note(id.repeat(36), query + ' ' + id.repeat(40), 's'.repeat(70)))
+    const h = await reviewHint(notes, query, { settings: { adaptive: true, maxAttach: 2 } })
+    assert.ok(h.includes('a'.repeat(36)) && h.includes('b'.repeat(36)), query)
+    assert.ok(Array.from(h).length <= 800)
+    const arg = h.split('\n').at(-1).match(/call_kettu_tool\((\{.*\})\)/)[1]
+    assert.deepEqual(JSON.parse(arg), { tool: 'read_session_history', arguments: { id: '<ID>' } })
+  }
+})
+
 test('ordinary constraints on libraries, files and caches allow recall', async () => {
   const notes = [note('db', 'Redis slow query 慢查询排查'), note('csv', 'CSV export 导出 CSV 乱码')]
   for (const [text, id] of [
