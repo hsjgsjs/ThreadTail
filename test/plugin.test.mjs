@@ -359,6 +359,20 @@ test('first project save warns about model selection and cost without probing th
   assert.deepEqual(p.storage.get('state')?.projects ?? {}, {})
 })
 
+test('accepting the initial static form with nothing selected never reads turns or bills a model', async () => {
+  const p = fresh({ sessionsRead: () => assert.fail('no read'), modelsAsk: () => assert.fail('no model') })
+  for (const locale of ['zh-CN', 'en']) {
+    const { form } = await setupPage(p, locale)
+    assert.match(form.submit.confirm, /未勾选|no selection/i)
+    assert.ok(form.submit.confirm.length <= 300)
+  }
+  await choose(p, [])
+  await settle(p)
+  await p.advance(20 * MINUTE)
+  assert.deepEqual(p.storage.get('state').projects, {})
+  assert.equal(p.questions.length, 0)
+})
+
 test('first-use model reminder follows the saved project selection and stays out of routine edits', async () => {
   const p = fresh()
   assert.ok((await setupPage(p)).warning)
@@ -2487,4 +2501,88 @@ test('quotes and code cannot override a direct request to ignore past chats', as
     const text = '继续 CSV export\n' + body + '不要使用之前的对话'
     assert.equal(await reviewHint([EXPORT], text), '')
   }
+})
+
+// Regression cases from the 1.9.0 review.
+test('a named progress query can find older retained work without leaking summary details', async () => {
+  const old = note('old', 'Redis 慢查询优化', '尚未发布', { at: NOW - 9 * DAY })
+  const distractors = [note('today', '今天的进度怎么样了'), note('unrelated', 'RedisX 发布')]
+  for (const q of ['Redis 进度怎么样了？', 'How is Redis going?', 'What is the status of Redis?']) {
+    const h = await reviewHint([old, ...distractors], q)
+    assert.match(h, /id: old/, q)
+    assert.doesNotMatch(h, /尚未发布|id: today|id: unrelated/)
+    assert.equal(await reviewHint([old], q, { settings: { adaptive: true, keepDays: 7 } }), '')
+  }
+  assert.equal(await reviewHint([old], '目前进度如何？'), '')
+  assert.equal(await reviewHint([old, ...distractors], '目前火星探测器怎么样了？'), '')
+  assert.equal(await reviewHint([note('x', '工具插件 1.40 适配')], '工具插件 1.4 进度如何？'), '')
+})
+
+test('Chinese progress queries can use enabled summary evidence and semantic fallback without sharing details', async () => {
+  const notes = [note('csv', 'CSV 导出乱码', '修复了 Excel 打开表格乱码问题', { at: NOW - 2 * DAY })]
+  const q = '表格乱码怎么样了？'
+  const h = await reviewHint(notes, q)
+  assert.match(h, /id: csv/)
+  assert.doesNotMatch(h, /Excel/)
+  for (const disabled of [{ attachSummary: false }, { summarize: false }]) {
+    assert.equal(await reviewHint(notes, q, { settings: { adaptive: true, ...disabled } }), '')
+  }
+  assert.match(await reviewHint([winter], '天冷了穿啥抗冻进度如何？'), /id: w/)
+})
+
+test('long bilingual hints fit every requested UUID, title and summary with the gateway intact', async () => {
+  for (const topic of ['Redis cache invalidation', '导出表格乱码']) {
+    const notes = Array.from({ length: 5 }, (_, i) => note(
+      '889aeb12-7532-4ae4-baab-12345678900' + i, (topic + ' ' + i).padEnd(40, 'x'), String(i).repeat(70),
+    ))
+    const prefix = topic.startsWith('Redis') ? '[recall] ' : '[回忆] '
+    for (const maxAttach of [5, 4, 3, 2, 1]) {
+      const h = await reviewHint(notes, prefix + topic, { settings: { adaptive: true, maxAttach, titles: 0 } })
+      assert.equal(h.match(/id: [\da-f-]{36}/g)?.length, maxAttach, topic)
+      assert.ok(Array.from(h).length <= 800 + Math.max(0, maxAttach - 2) * 180)
+      for (const n of notes.slice(0, maxAttach)) assert.ok(h.includes(n.title) && h.includes(n.summary))
+      const args = h.split('\n').at(-1).match(/call_kettu_tool\((\{.*\})\)/)[1]
+      assert.deepEqual(JSON.parse(args), { tool: 'read_session_history', arguments: { id: '<ID>' } })
+    }
+  }
+})
+
+test('a project-wide word cannot justify a tied semantic pair', async () => {
+  const pair = [note('a', '插件安装 1', '插件安装的保密细节'), note('b', '插件安装 2', '插件安装的保密细节')]
+  const filler = ['插件配色', '插件上架', '插件图标', '社区聚餐', '冬季衣服', '旅游攻略'].map((title, i) => note('n' + i, title))
+  assert.equal(await reviewHint([...pair, ...filler], '插件装不上'), '')
+  const h = await reviewHint([...pair, ...filler.slice(1), note('extra', '宠物饲料')], '插件装不上')
+  assert.match(h, /id: a/)
+  assert.match(h, /id: b/)
+})
+
+test('bulk progress refreshes reuse inventory while detail, wake and completion still check for deletion', async () => {
+  let lists = 0, release
+  const gate = new Promise(resolve => { release = resolve })
+  const sessions = ['one', 'two', 'three', 'four', 'five', 'six'].map(id => session(id, id))
+  const { p } = sample(sessions.map(s => s.id), {
+    sessions, sessionsList: () => { lists++; return sessions.slice(0, 2) },
+    modelsAsk: async () => { await gate; return '生成成功' },
+  })
+  await click(p, five(await look(p)))
+  await settle(p)
+  assert.equal(p.questions.length, 2)
+  const before = lists
+  for (let i = 0; i < 6; i++) assert.ok((await look(p)).some(b => b.type === 'progress'))
+  assert.ok(lists - before <= 1, 'full scans during six progress refreshes: ' + (lists - before))
+  const cached = lists
+  await p.advance(16_000)
+  await look(p)
+  assert.equal(lists, cached + 1, 'the batch picker expires')
+  sessions[5].id = 'gone'
+  await p.hook('view.data', { view: 'note', params: { id: 'six' }, locale: 'zh-CN' })
+  assert.equal(kept(p).six, undefined)
+  sessions[4].id = 'removed'
+  await p.emit('background.wake', {})
+  assert.equal(kept(p).five, undefined)
+  release()
+  await settle(p)
+  sessions[3].id = 'removed-too'
+  await look(p)
+  assert.equal(kept(p).four, undefined)
 })

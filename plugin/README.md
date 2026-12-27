@@ -29,7 +29,7 @@ Most of the time, just chat as usual. Common cues when you want more control:
 | Goal | Example |
 |---|---|
 | Mention earlier work naturally | `The CSV export broke again—can we check how we fixed it?` |
-| Ask for status on recent work | Start with `How is Redis going?` (prioritizes specific recent work titles within 7 days, IDs only) |
+| Ask for status on recent work | Start with `How is Redis going?` (checks the last 7 days first, then other retained matches, titles and IDs only) |
 | Pick up your latest task in a new chat | Start with `Continue` to find the most recent idle chat within 7 days |
 | Resume by date or topic | `Resume yesterday’s Redis chat` or `Continue “CSV export”` |
 | Return to a topic mid-chat | `Resume the Redis discussion` (adds one new title and ID if not already hinted here) |
@@ -40,6 +40,7 @@ Most of the time, just chat as usual. Common cues when you want more control:
 
 > - **Semantic paraphrase matching currently supports Chinese only** (and works best with summaries and keywords enabled). English words and technical names match literally.
 > - **Suggest history during a chat** is on by default when **Match the topic** is enabled. A bare “continue” or semantic similarity alone won’t trigger a follow-up. Turning off follow-ups keeps `[recall]` available; turning off **Chat recall** disables all hints.
+> - Automatic follow-ups match titles only. Pausing the current task skips just that message. Initial and manual hints with IDs, including instructions, have an 800-character budget for up to two matches. Each additional match adds 180 characters, up to 1,340 for five. The optional list of older titles is separate.
 > - Recall triggers on regular messages sent while the agent is idle—instructions added during an active turn do not trigger recall, and sent hints cannot be withdrawn.
 > - Enabling **Only when words match** overrides `[recall]`’s wider search. Chats marked with `[no-memory]` (or `[临时]`) are also skipped during later backfill; Kettu still keeps the chat.
 
@@ -73,7 +74,7 @@ To control initial usage yourself, leave **Write summaries** on and set **Summar
   1. **Background summarization:** When **Write summaries** is on, titles, redacted user prompts, recent assistant reply excerpts (and visible `/compact` summaries) from selected projects are sent to your configured **light (small) model**. Generated keywords stay local for matching and are never attached to prompts.
   2. **Chat recall:** First messages and manual recall respect your hint and summary settings; automatic follow-ups send one title and ID to the current model with no extra model call for matching. If the agent checks details through Kettu, **the original past turns also enter the current model’s context**.
 - **Cross-provider exposure:** You may switch models or providers across chats (e.g., Provider A in the old chat, Provider B as your light model, Provider C in the new chat). Past excerpts, hints, or original turns sent to a provider may be retained under that provider’s policies and cannot be recalled.
-- **Redaction limits, local storage, and dedup IDs:** Before sending or storing, automated rules try to mask common keys, tokens, Basic auth headers, cookies, emails, and Chinese phone/ID numbers, but **cannot detect names, companies, client data, business secrets, or custom credentials—keep confidential projects unselected**. Notes are stored in **plain text** (unencrypted) in local Kettu plugin storage for 14 days and up to 30 per project by default. To prevent duplicate hints or re-import, ThreadTail keeps opaque IDs for processed/excluded/muted chats and up to 1,500 pairs of receiving and suggested chat IDs (no prompt text is stored in these records).
+- **Redaction limits, local storage, and dedup IDs:** Before sending or storing, automated rules try to mask common keys, tokens, Basic auth headers, cookies, emails, and Chinese phone/ID numbers, but **cannot detect names, companies, client data, business secrets, or custom credentials—keep confidential projects unselected**. Notes are stored in **plain text** (unencrypted) in local Kettu plugin storage for 14 days and up to 30 per project by default. To prevent duplicate hints or re-import, ThreadTail keeps opaque IDs for processed and excluded chats, the 500 most recently muted chat IDs and up to 1,500 pairs of receiving and suggested chat IDs (no prompt text is stored in these records).
 
 | Permission | Purpose |
 |---|---|

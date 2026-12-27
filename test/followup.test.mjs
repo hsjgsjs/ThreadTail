@@ -198,3 +198,62 @@ test('concurrent same-topic lookups cannot both add the same chat', async () => 
   const results = await Promise.all([next(p, 'CSV 导出乱码'), next(p, 'CSV 导出乱码')])
   assert.equal(results.filter(Boolean).length, 1)
 })
+
+// A pause in the current task is different from declining history for the chat.
+test('a later pause skips just that message, including references to the current error', async () => {
+  for (const q of ['不要继续了，先看看测试', '别继续了，换方案 B', '不要参考刚才的报错，看这份新日志',
+    '不要参考刚才的 CSV 导出乱码', '不用接着了，Redis 登录接口限流先放放']) {
+    const p = load()
+    assert.equal(await next(p, q), '', q)
+    assert.deepEqual((await snapshot(p)).muted, [], q)
+    assert.deepEqual(ids(await next(p, '说回之前的 CSV 导出乱码')), ['csv'], q)
+  }
+})
+
+test('explicit later refusals still mute automatic hints but allow a subsequent manual request', async () => {
+  for (const q of ['不要参考之前的会话', '不要回忆之前的', '不要继续了，别读旧会话，不要引用历史', "Don't use previous chats"]) {
+    const p = load()
+    assert.equal(await next(p, q), '', q)
+    assert.deepEqual((await snapshot(p)).muted, ['active'], q)
+    assert.equal(await next(p, '说回之前的 CSV 导出乱码'), '', q)
+    assert.deepEqual(ids(await next(p, '[回忆] 继续「CSV 导出乱码」')), ['csv'], q)
+  }
+})
+
+test('a lone tool after continue needs a history cue even if the whole title is the tool', async () => {
+  for (const title of ['Docker 镜像瘦身', 'Docker']) {
+    for (const q of ['继续用 Docker', '继续看 Redis', 'continue with docker', '继续 Docker', '继续使用 Docker']) {
+      assert.equal(await next(load({ notes: [db, note('docker', title)] }), q), '', q + title)
+    }
+  }
+  const yesterday = { ...db, at: now - 86400000 }
+  for (const q of ['继续昨天聊的 Redis', '之前讨论的 Redis 呢？', 'resume the Redis discussion', '说回 Redis', '回到 Redis']) {
+    assert.deepEqual(ids(await next(load({ notes: [yesterday] }), q)), ['db'], q)
+  }
+})
+
+test('history cues alone cannot promote a generated phrase, summary or version into a later title hint', async () => {
+  const trip = note('trip', '旅游攻略', '数据库索引和查询性能 v2.0', { words: '低温防寒, 合同漏洞' })
+  for (const q of ['上次说的合同漏洞补了没', '之前聊的数据库索引和查询性能', '上次聊的合同漏洞 v2.0']) {
+    assert.equal(await next(load({ notes: [trip] }), q), '', q)
+  }
+  assert.match(await next(load({ notes: [trip] }), '[回忆] 数据库索引和查询性能'), /id: trip/)
+})
+
+test('mute records are bounded on save and cleaned after exclusion, forget or confirmed deletion', async () => {
+  const muted = Array.from({ length: 502 }, (_, i) => 'old-' + i)
+  const p = load({ state: { muted } })
+  await next(p, '不要参考之前的会话')
+  const kept = (await snapshot(p)).muted
+  assert.equal(kept.length, 500)
+  assert.equal(kept[0], 'old-3')
+  assert.equal(kept.at(-1), 'active')
+  await next(p, '[临时] 不记了')
+  assert.ok(!(await snapshot(p)).muted.includes('active'))
+
+  const gone = load({ state: { muted: ['csv', 'db', 'other'] }, sessions: [session('db', { title: db.title })] })
+  await gone.hook('view.data', { view: 'home', params: {}, locale: 'zh-CN' })
+  assert.deepEqual((await snapshot(gone)).muted, ['db', 'other'])
+  await gone.hook('view.action', { view: 'home', action: 'forget', row: 'db', locale: 'en' })
+  assert.deepEqual((await snapshot(gone)).muted, ['other'])
+})
