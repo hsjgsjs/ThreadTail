@@ -1,0 +1,75 @@
+# ThreadTail Full Guide
+
+This page holds the complete reference for recall rules, manual summary batches, privacy limits, and permissions. For the concise overview, see the [Marketplace listing README](../plugin/README.md) or [repository home](../README.md).
+
+## All Cues & Behavior Details
+
+| Goal | Example |
+|---|---|
+| Mention earlier work naturally | `The CSV export broke again—can we check how we fixed it?` |
+| Ask for status on recent work | Start with `How is Redis going?` (checks last 7 days first, then other retained matches; titles and IDs only) |
+| Pick up your latest task in a new chat | Start with `Continue` to find the most recent idle chat within 7 days |
+| Resume by date or topic | `Resume yesterday’s Redis chat` or `Continue “CSV export”` |
+| Return to a topic mid-chat | `Resume the Redis discussion` (adds one new title and ID if not already hinted here) |
+| Revisit an earlier suggestion | Send `[recall] Continue “CSV export”` on any regular turn |
+| Search wider or by date | `[recall] yesterday` (use `[recall]` alone to widen recall) |
+| Stop automatic recall in this chat, keep recording | `Don't use previous chats` (explicit `[recall]` remains available) |
+| Keep this chat off the record | `[no-memory] Start fresh` (skips hints and summaries for this chat) |
+
+### Boundaries & Details
+
+- **Semantic paraphrase matching currently supports Chinese only** (best with summaries and keywords enabled). English words and technical names match literally.
+- **Cross-agent hints & reading original turns:** Matched chats from another agent label their source agent. Reading original turns by ID (`read_session_history`) requires **Kettu’s built-in MCP** to be enabled for the target agent; when off, the agent still sees titles, source labels, and available summaries, but cannot fetch original turns.
+- **Local matching before summaries are ready:** For recent chats still within the 15-minute idle wait or paused by the daily limit, ThreadTail keeps a small set of redacted topical terms in memory only during the current Kettu run for local first-turn and `[recall]` matching—never persisted to disk, never sent to a model, and never attached as excerpts (titles and IDs only). They clear once a summary is written, cleared, or forgotten.
+- **Mid-chat follow-ups:** On by default when **Match the topic** is enabled, matching titles only. A bare “continue” or semantic similarity alone will not trigger a follow-up; pausing the current task skips just that message. Turning off follow-ups keeps `[recall]` available; turning off **Chat recall** disables all hints.
+- **Hint character budgets:** Initial and manual hints with IDs (including instructions) have an 800-character budget for up to two matches; each additional match adds 180 characters, up to 1,340 for five. Optional older title lists are counted separately.
+- **Trigger timing:** Recall triggers only on regular messages sent while the agent is idle; instructions added mid-turn do not trigger recall, and sent hints cannot be withdrawn.
+- **Strict literal mode & exclusion:** Enabling **Only when words match** overrides `[recall]`’s wider search. Chats marked `[no-memory]` (or `[临时]`) are also skipped during later backfill; Kettu still keeps the chat.
+
+## Getting Started & Early-Tester Upgrade
+
+> **Early testers:** Kettu treats the old `recent-sessions` ZIP and the public `threadtail` ZIP as separate installations. Disable the old copy before enabling the new one and verify project/summary settings to avoid duplicate hints or charges. Settings and notes may not carry over.
+
+Requires **Kettu 0.1.109** or later. No project is selected on first install.
+
+1. Check **Kettu Settings › Agents › Model for lightweight tasks** before selecting projects; verify availability, account, and pricing, or pick a low-cost specific model.
+2. Open the **ThreadTail** plugin page, review the data-flow notice, select your projects, and save.
+3. With **Write summaries** on (default), saving backfills up to 5 recent idle chats per selected project (30 requests/day default). To use titles only with zero light-model calls, turn off **Write summaries** before selecting projects.
+
+### Deletion & Cleanup
+
+- Deleting a Kettu chat removes its local title, summary, and keywords when you open the plugin page or at the next background wake (normally every 10 minutes).
+- Archived chats stay out of hints and follow retention settings. Cleanup makes no model calls.
+- You can forget any note, clear all summaries and keywords, or deselect a project at any time (requests already sent cannot be recalled).
+
+## Manual Summaries & Cost Control
+
+To control initial usage yourself, keep **Write summaries** on and set **Summaries for earlier sessions** to **0** before saving projects; chats with new turns will still summarize after going idle.
+
+- **Fill missing summaries:** Processes retained sessions newest first across selected projects (or per project when expanded), skipping existing summaries and sessions judged not to need one.
+- **Fill latest 5:** Works toward 5 summaries newest first, moving past active, unavailable, temporary, or too-short chats, reporting checks, requests, summaries, and skip reasons. Makes at most 5 requests per batch; if blank results leave a shortfall and candidates remain, you can confirm another batch for just the shortfall.
+- **Summarize now / Regenerate summary:** Available per row; bypasses the 15-minute wait while still skipping active, archived, and temporary chats. A rewrite that yields no usable summary preserves the previous one.
+- **Cost, stop, & one-batch overage:** Confirmations show the batch request cap and remaining daily quota. Manual and automatic calls share the daily counter. **Stop this batch** halts remaining requests, though sent calls may still bill and unfinished batches do not roll over. When quota runs short, actions marked **over limit** authorize extra requests for that single batch only without raising your daily setting.
+
+## Privacy, Data Flow, & Permissions
+
+- **Two model data flows:**
+  1. **Background summarization:** Titles, redacted user prompts, recent assistant reply excerpts (and visible `/compact` summaries) from selected projects go to your configured light model; generated keywords stay local and are never attached to prompts.
+  2. **Chat recall:** First messages and manual recall follow your hint/summary settings; automatic follow-ups send one title and ID only. If the agent checks details through Kettu, original past turns also enter the current model’s context.
+- **Cross-provider exposure:** Original chat, light model, and current chat providers may differ, and sent data cannot be recalled.
+- **Redaction & storage limits:** Automated rules mask common keys, tokens, Basic auth headers, cookies, emails, and Chinese phone/ID numbers, but **cannot detect names, companies, client data, business secrets, or custom credentials—keep confidential projects unselected**. Notes are stored in plain text (unencrypted) for 14 days and up to 30 per project by default. To prevent duplicates and re-imports, ThreadTail stores opaque processed/excluded IDs, the 500 most recent muted chat IDs, and up to 1,500 receiving/suggested ID pairs (no prompt text).
+
+| Permission | Purpose |
+|---|---|
+| `sessions.summary` | List projects and verify titles, source agent, project membership, activity, and archive status |
+| `sessions.content` | Read excerpts from selected projects for light-model summaries (permission spans all chats; project boundaries are enforced by the script) |
+| `models.ask` | Call your configured light model for one-line summaries and local keywords |
+| `prompt.attach` | Attach initial, follow-up, and manual recall hints to the current chat |
+| `background` | Check idle chats, prune expired notes, and clean up deleted chat notes every 10 minutes |
+
+ThreadTail requests **no** direct network, file-system, or command-execution permissions. Static Chinese character vector attribution and MIT license details are in [THIRD_PARTY_NOTICES.txt](../plugin/THIRD_PARTY_NOTICES.txt).
+
+## Feedback & Security
+
+- [Report a bug or suggest a feature](https://github.com/hsjgsjs/ThreadTail/issues/new/choose) (use fictional titles and prompts; never upload real chats, session IDs, screenshots, account details, or raw logs)
+- [Privacy and security reports](../SECURITY.md)
