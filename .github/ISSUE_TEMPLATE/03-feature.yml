@@ -1,0 +1,26 @@
+name: 功能建议
+description: 提出能改善跨会话衔接的具体建议。
+title: "[建议] "
+body:
+  - type: markdown
+    attributes:
+      value: 请用虚构的场景或对话举例，避免分享任何真实会话内容。
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你遇到了什么困难
+      description: 什么样的项目、话题或使用方式会遇到这个问题？
+    validations:
+      required: true
+  - type: textarea
+    id: behavior
+    attributes:
+      label: 希望拾话狐怎么做
+      description: 可以举一个希望触发的例子，再举一个应该保持安静的例子。
+    validations:
+      required: true
+  - type: textarea
+    id: tradeoffs
+    attributes:
+      label: 隐私、性能或成本方面的考虑
+      description: 例如是否需要新设置、更多上下文或额外的摘要请求。

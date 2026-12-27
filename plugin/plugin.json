@@ -1,0 +1,306 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
+  "name": "recent-sessions",
+  "displayName": "ThreadTail",
+  "version": "1.7.5",
+  "description": "New chats pick up recent project chats—no memory DB. Chinese-only semantics; history excerpts go to your light model (default) and matched history to the new chat’s model.",
+  "license": "MIT",
+  "extensions": {
+    "sh.kettu": {
+      "format": 1,
+      "kettu": ">=0.1.109",
+      "script": "./sh.kettu/main.js",
+      "api": 1,
+      "title": {
+        "en": "ThreadTail",
+        "zh-CN": "拾话狐 ThreadTail"
+      },
+      "description": {
+        "en": "New chats pick up recent project chats—no memory DB. Chinese-only semantics; history excerpts go to your light model (default) and matched history to the new chat’s model.",
+        "zh-CN": "新会话自然衔接同项目近期对话，无需自建记忆库。语义召回目前仅支持中文；历史会话片段默认会发给轻量模型写摘要，命中线索（及按需回看原文）会发给新会话模型。"
+      },
+      "permissions": [
+        "sessions.summary",
+        "sessions.content",
+        "prompt.attach",
+        "models.ask",
+        "background"
+      ],
+      "events": [
+        "session.beforeSend",
+        "session.turnEnded",
+        "session.renamed"
+      ],
+      "background": {
+        "every": "10m"
+      },
+      "settings": [
+        {
+          "type": "section",
+          "title": {
+            "en": "First tick your projects on this page",
+            "zh-CN": "先在本页勾选项目"
+          },
+          "description": {
+            "en": "The chooser uses session metadata. Unselected projects do not contribute notes or hints.",
+            "zh-CN": "项目列表需要会话元数据。未勾选的项目不会生成笔记或附加提示。"
+          }
+        },
+        {
+          "key": "attach",
+          "type": "boolean",
+          "title": {
+            "en": "Auto-recall in new chats",
+            "zh-CN": "新会话自动衔接"
+          },
+          "description": {
+            "en": "Attach relevant prior-chat hints on the first message only. Prefix with [no-memory] to exclude a chat from this plugin; Kettu still keeps it.",
+            "zh-CN": "开启后仅在新会话首句自动附带相关旧会话线索。首句以 [临时] 开头可排除本次会话，Kettu 仍保留对话。"
+          },
+          "default": true
+        },
+        {
+          "key": "adaptive",
+          "type": "boolean",
+          "title": {
+            "en": "Match the topic",
+            "zh-CN": "按话题智能召回"
+          },
+          "description": {
+            "en": "Strong matches can include summaries; weak matches include titles and IDs only. Works naturally or with cues like “resume yesterday’s Redis chat” and [recall]. Off always attaches the latest chats from the past 7 days.",
+            "zh-CN": "强匹配可带摘要，弱匹配只附标题和 ID；日常自然提起或说“继续昨天的 Redis”、[回忆] 均可触发。关闭后改为固定附上近 7 天最新会话列表。"
+          },
+          "default": true,
+          "showWhen": {
+            "key": "attach",
+            "is": true
+          }
+        },
+        {
+          "key": "semantic",
+          "type": "boolean",
+          "title": {
+            "en": "Semantic matching (Chinese only)",
+            "zh-CN": "语义召回（仅中文）"
+          },
+          "description": {
+            "en": "Match Chinese paraphrases locally without an extra model call (adds at most one title and ID). English words and technical names still match literally. Inactive when “Only when words match” is on.",
+            "zh-CN": "在本机识别中文的不同说法，最多补一条标题和 ID，不额外请求模型。英文和技术名词仍按字面匹配。开启「只在字面相关时附上」时不生效。"
+          },
+          "default": true,
+          "showWhen": {
+            "key": "adaptive",
+            "is": true
+          }
+        },
+        {
+          "key": "maxAttach",
+          "type": "number",
+          "title": {
+            "en": "Hints with ID, at most",
+            "zh-CN": "最多附上"
+          },
+          "min": 1,
+          "max": 5,
+          "unit": {
+            "en": "sessions",
+            "zh-CN": "个会话"
+          },
+          "default": 2,
+          "showWhen": {
+            "key": "attach",
+            "is": true
+          },
+          "description": {
+            "en": "Maximum hints with an ID. Summaries depend on the match and settings.",
+            "zh-CN": "附带 ID 的会话条数上限，是否带摘要取决于匹配程度和设置。"
+          }
+        },
+        {
+          "key": "titles",
+          "type": "number",
+          "title": {
+            "en": "Titles of earlier sessions",
+            "zh-CN": "再附多少个更早的标题"
+          },
+          "description": {
+            "en": "Extra titles in latest-chats mode or with [recall]. Set 0 to omit.",
+            "zh-CN": "仅在固定近期列表或 [回忆] 模式追加，填 0 关闭。"
+          },
+          "min": 0,
+          "max": 30,
+          "unit": {
+            "en": "titles",
+            "zh-CN": "个标题"
+          },
+          "default": 20,
+          "showWhen": {
+            "key": "attach",
+            "is": true
+          }
+        },
+        {
+          "key": "onlyRelated",
+          "type": "boolean",
+          "title": {
+            "en": "Only when words match",
+            "zh-CN": "只在字面相关时附上"
+          },
+          "description": {
+            "en": "Keep high-confidence literal matches only and skip weak/semantic hints. Takes priority over [recall]. Explicit titles, dates, and plain continuations still work.",
+            "zh-CN": "只保留高置信字面匹配，排除弱匹配与语义补充，优先于 [回忆] 的宽召回。点名标题、仅按日期找回与简短续聊仍可用。"
+          },
+          "default": false,
+          "showWhen": {
+            "key": "attach",
+            "is": true
+          }
+        },
+        {
+          "key": "summarize",
+          "type": "boolean",
+          "title": {
+            "en": "Write summaries",
+            "zh-CN": "生成摘要"
+          },
+          "description": {
+            "en": "Send idle chat excerpts to the light model. Off disables both writing and using stored summaries and keywords. Existing data stays until cleared.",
+            "zh-CN": "闲置后把会话片段发给轻量模型。关闭后只用标题，旧摘要和关键词保留在本机，可单独清除。"
+          },
+          "default": true
+        },
+        {
+          "key": "attachSummary",
+          "type": "boolean",
+          "title": {
+            "en": "Use summaries",
+            "zh-CN": "使用已有摘要"
+          },
+          "description": {
+            "en": "Include summaries in matching and hints.",
+            "zh-CN": "允许把摘要用于匹配并发给当前智能体。"
+          },
+          "default": true,
+          "showWhen": {
+            "key": "summarize",
+            "is": true
+          }
+        },
+        {
+          "key": "matchKeywords",
+          "type": "boolean",
+          "title": {
+            "en": "Match keywords locally",
+            "zh-CN": "用关键词本地匹配"
+          },
+          "description": {
+            "en": "Match generated synonyms without attaching them.",
+            "zh-CN": "用摘要模型给出的同义词匹配，不附加这些关键词。"
+          },
+          "default": true,
+          "showWhen": {
+            "key": "summarize",
+            "is": true
+          }
+        },
+        {
+          "key": "fill",
+          "type": "number",
+          "title": {
+            "en": "Summaries for earlier sessions",
+            "zh-CN": "给多少个旧会话补写摘要"
+          },
+          "description": {
+            "en": "The latest ones of each project you tick. The others are kept by title.",
+            "zh-CN": "每个勾选的项目里最近的几个，其余只记标题。"
+          },
+          "min": 0,
+          "max": 100,
+          "unit": {
+            "en": "sessions",
+            "zh-CN": "个会话"
+          },
+          "default": 5,
+          "showWhen": {
+            "key": "summarize",
+            "is": true
+          }
+        },
+        {
+          "key": "dailyLimit",
+          "type": "number",
+          "title": {
+            "en": "Daily summary requests",
+            "zh-CN": "每天最多请求摘要"
+          },
+          "min": 1,
+          "max": 200,
+          "unit": {
+            "en": "times",
+            "zh-CN": "次"
+          },
+          "default": 30,
+          "showWhen": {
+            "key": "summarize",
+            "is": true
+          }
+        },
+        {
+          "key": "keepDays",
+          "type": "number",
+          "title": {
+            "en": "Forget after",
+            "zh-CN": "多久后忘掉"
+          },
+          "description": {
+            "en": "Only what this plugin noted is removed. Your sessions stay.",
+            "zh-CN": "只删除本插件记下的线索，不会删除你的会话。"
+          },
+          "min": 1,
+          "max": 90,
+          "unit": {
+            "en": "days",
+            "zh-CN": "天"
+          },
+          "default": 14
+        },
+        {
+          "key": "keepCount",
+          "type": "number",
+          "title": {
+            "en": "Keep in each project",
+            "zh-CN": "每个项目最多保留"
+          },
+          "min": 5,
+          "max": 100,
+          "unit": {
+            "en": "sessions",
+            "zh-CN": "个会话"
+          },
+          "default": 30
+        }
+      ],
+      "views": [
+        {
+          "id": "home",
+          "kind": "page",
+          "page": true,
+          "title": {
+            "en": "Projects and what is kept",
+            "zh-CN": "选择项目与已记下的会话"
+          },
+          "icon": "clock"
+        },
+        {
+          "id": "note",
+          "kind": "detail",
+          "title": {
+            "en": "What is kept of a session",
+            "zh-CN": "记下的内容"
+          },
+          "icon": "clock"
+        }
+      ]
+    }
+  }
+}

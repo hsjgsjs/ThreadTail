@@ -1,0 +1,29 @@
+# Generated packages and local tooling
+/dist/
+/tmp/
+/node_modules/
+.venv/
+__pycache__/
+*.py[cod]
+*.zip
+*.log
+.DS_Store
+.idea/
+.vscode/
+
+# Credentials, local histories and models
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.sqlite*
+*.db
+*.jsonl
+*.safetensors
+*.onnx
+/.kettu/
+/.claude/
+/.codex/
+/sessions/
+/models/

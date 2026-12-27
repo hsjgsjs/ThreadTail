@@ -1,0 +1,41 @@
+name: Check ThreadTail
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Validate the embedded vector table
+        run: python3 dev/build-zh.py --check
+      - name: Test three time zones
+        run: |
+          for zone in UTC Asia/Shanghai America/Los_Angeles; do
+            echo "Testing $zone"
+            TZ="$zone" node --test
+          done
+      - name: Build and check the install ZIP
+        run: |
+          python3 dev/package.py
+          (cd dist && sha256sum --check -- *.sha256)
+          unzip -q dist/*.zip -d "$RUNNER_TEMP/threadtail"
+          node dev/continuity.mjs "$RUNNER_TEMP/threadtail"

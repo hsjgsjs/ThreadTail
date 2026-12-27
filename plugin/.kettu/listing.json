@@ -1,0 +1,34 @@
+{
+  "language": "en",
+  "name": "ThreadTail",
+  "description": "Natural cross-chat continuity in each project—no memory DB",
+  "tags": [
+    "sessions",
+    "memory",
+    "context",
+    "search",
+    "chinese"
+  ],
+  "locales": {
+    "en": {
+      "name": "ThreadTail",
+      "description": "Natural cross-chat continuity in each project—no memory DB"
+    },
+    "zh-CN": {
+      "name": "拾话狐 ThreadTail",
+      "description": "新会话自然衔接同项目近期对话，轻量低打扰，无需自建记忆库"
+    }
+  },
+  "examples": {
+    "en": [
+      "The CSV export broke again—can we check how we fixed it?",
+      "Resume yesterday’s Redis chat",
+      "[recall] yesterday"
+    ],
+    "zh-CN": [
+      "导出 CSV 又出问题了，帮我看看之前怎么改的",
+      "继续昨天聊的 Redis",
+      "[回忆] 上周五"
+    ]
+  }
+}
