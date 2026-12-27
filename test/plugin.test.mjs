@@ -2586,3 +2586,148 @@ test('bulk progress refreshes reuse inventory while detail, wake and completion 
   await look(p)
   assert.equal(kept(p).four, undefined)
 })
+
+// 1.9.3: cross-agent source labels, in-memory local cues for recent unsummarized chats, and MCP note.
+test('hints label the source agent only when crossing agents and strip opaque plugin/external IDs', async () => {
+  const notes = [
+    note('a', '登录接口限流', '给登录接口加了 Redis 限流'),
+    note('b', 'CSV export flags', 'Added --json to the export command'),
+    note('c', '插件发布检查', '已完成打包校验'),
+    note('d', '语音提醒配置', '配置了早间提醒'),
+  ]
+  const sessions = [
+    session('a', notes[0].title, { agent: 'claude-code~self-claude' }),
+    session('b', notes[1].title, { agent: 'codex~team' }),
+    session('c', notes[2].title, { agent: 'plugin~p0123456789ab-helper' }),
+    session('d', notes[3].title, { agent: 'external~muse-0123456789ab' }),
+  ]
+  const p = load(notes, { sessions, settings: { adaptive: true, maxAttach: 2 } })
+  const same = (await first(p, '登录接口的限流阈值调一下', { agent: 'claude-code~self-claude' })).attach[0].text
+  assert.match(same, /（id: a）/)
+  assert.doesNotMatch(same, /来自/)
+
+  const crossZh = (await first(load(notes, { sessions, settings: { adaptive: true, maxAttach: 2 } }),
+    '登录接口的限流阈值调一下', { agent: 'claude-code~my-model-deepseek' })).attach[0].text
+  assert.match(crossZh, /（来自 claude-code~self-claude，id: a）/)
+
+  const crossEn = (await first(load(notes, { sessions, settings: { adaptive: true, maxAttach: 2 } }),
+    'Check the CSV export flags for --json', { agent: 'antigravity' })).attach[0].text
+  assert.match(crossEn, /\(from codex~team, id: b\)/)
+
+  const plug = (await first(load(notes, { sessions, settings: { adaptive: true, maxAttach: 2 } }),
+    '插件发布检查的打包校验怎么样了', { agent: 'antigravity' })).attach[0].text
+  assert.match(plug, /来自 plugin~helper，id: c/)
+  assert.doesNotMatch(plug, /0123456789ab/)
+
+  const ext = (await first(load(notes, { sessions, settings: { adaptive: true, maxAttach: 2 } }),
+    '语音提醒配置怎么改', { agent: 'antigravity' })).attach[0].text
+  assert.match(ext, /来自 external~muse，id: d/)
+  assert.doesNotMatch(ext, /0123456789ab/)
+})
+
+test('cross-agent labels stay within hint budgets and drop labels before dropping matched IDs', async () => {
+  for (const topic of ['Redis cache invalidation', '导出表格乱码']) {
+    const notes = Array.from({ length: 5 }, (_, i) => note(
+      '889aeb12-7532-4ae4-baab-12345678900' + i, (topic + ' ' + i).padEnd(40, 'x'), String(i).repeat(70),
+    ))
+    const sessions = notes.map((n) => session(n.id, n.title, { agent: 'claude-code~my-model-deepseek' }))
+    const prefix = topic.startsWith('Redis') ? '[recall] ' : '[回忆] '
+    for (const maxAttach of [5, 2]) {
+      const p = load(notes, { sessions, settings: { adaptive: true, maxAttach, titles: 0 } })
+      const h = (await first(p, prefix + topic, { agent: 'antigravity' })).attach[0].text
+      assert.equal(h.match(/id: [\da-f-]{36}/g)?.length, maxAttach, `${topic} ${maxAttach}`)
+      assert.ok(Array.from(h).length <= 800 + Math.max(0, maxAttach - 2) * 180, `${topic} ${maxAttach}`)
+      if (maxAttach === 2) assert.equal(h.match(/claude-code~my-model-deepseek/g)?.length, 2, topic)
+    }
+  }
+})
+
+test('recent unsummarized sessions use in-memory redacted cues for first-turn recall without saving prompt text', async () => {
+  const work = session('work', 'kettu 记忆插件审查与优化', { agent: 'antigravity' })
+  const sessions = [work]
+  const p = load([], {
+    sessions,
+    settings: { adaptive: true, maxAttach: 2 },
+    sessionsRead: () => assert.fail('must not read history during beforeSend or turnEnded'),
+    modelsAsk: () => assert.fail('must not call model during idle window'),
+  })
+  await p.hook('session.beforeSend', {
+    sessionId: 'work',
+    session: { ...work, title: null, state: 'ready' },
+    text: '帮我审查 ThreadTail 的跨 agent 注入和上架预检\n```js\nconst CODE_ONLY_TOKEN = 1\n```\n> QUOTED_ONLY_WORD\nAuthorization: Basic dXNlcjpwYXNzMTIzNDU2',
+  })
+  await p.emit('session.turnEnded', { session: work, outcome: 'completed', durationMs: 1 })
+  // Stored state must never persist raw prompt text or local cue tokens.
+  assert.doesNotMatch(JSON.stringify(p.storage.get('state')), /ThreadTail|上架预检|CODE_ONLY|QUOTED_ONLY|dXNlc/)
+
+  // Within the 15-minute idle wait (no summary yet), another agent recalls the recent work session.
+  const h = (await first(p, '帮我看看最近做的 ThreadTail 跨 agent 注入和上架准备', { agent: 'claude-code~my-model-deepseek' })).attach[0].text
+  assert.match(h, /kettu 记忆插件审查与优化/)
+  assert.match(h, /来自 antigravity，id: work/)
+  assert.doesNotMatch(h, /上架预检|dXNlc|CODE_ONLY/)
+
+  // Progress query naming a product only mentioned in the recent unsummarized chat also finds it.
+  const prog = (await p.hook('session.beforeSend', {
+    sessionId: 'prog', session: session('prog', null, { agent: 'codex' }), text: 'ThreadTail 进度怎么样了？',
+  })).attach[0].text
+  assert.match(prog, /来自 antigravity，id: work/)
+
+  // Code blocks, quoted lines and redacted secrets never match via local cues.
+  for (const leak of ['查一下 CODE_ONLY_TOKEN 的用法', '查一下 QUOTED_ONLY_WORD 的来源', '排查 dXNlcjpwYXNzMTIzNDU2 鉴权']) {
+    assert.equal(await p.hook('session.beforeSend', {
+      sessionId: 'leak-' + leak.slice(0, 6), session: session('leak', null, { agent: 'codex' }), text: leak,
+    }), undefined, leak)
+  }
+
+  // Active running chats never use local cues.
+  work.state = 'running'
+  assert.equal(await p.hook('session.beforeSend', {
+    sessionId: 'while-running', session: session('while-running', null, { agent: 'codex' }),
+    text: '帮我看看 ThreadTail 跨 agent 注入和上架准备',
+  }), undefined)
+  work.state = 'ready'
+
+  // Clearing summaries, disabling summarize/matchKeywords, or expiring after 24h clears local cues.
+  await p.hook('view.action', { view: 'home', action: 'clearSummaries', locale: 'zh-CN' })
+  assert.equal(await p.hook('session.beforeSend', {
+    sessionId: 'after-clear', session: session('after-clear', null, { agent: 'codex' }),
+    text: '帮我看看 ThreadTail 跨 agent 注入和上架准备',
+  }), undefined)
+})
+
+test('local cues respect temporary exclusion, titles-only mode, 24h expiry, and summary handoff', async () => {
+  // Temporary chats never record local cues.
+  const temp = session('temp', '临时讨论', { agent: 'antigravity' })
+  const pTemp = load([], { sessions: [temp], settings: { adaptive: true } })
+  await pTemp.hook('session.beforeSend', { sessionId: 'temp', session: temp, text: '[临时] 讨论 ThreadTail 上架预检' })
+  await pTemp.emit('session.turnEnded', { session: temp, outcome: 'completed', durationMs: 1 })
+  assert.equal(await first(pTemp, 'ThreadTail 上架预检怎么样了'), undefined)
+
+  // Titles-only mode (summarize: false) never records or uses local cues.
+  const work = session('work', '常规检查', { agent: 'antigravity' })
+  const pOff = load([], { sessions: [work], settings: { adaptive: true, summarize: false } })
+  await pOff.hook('session.beforeSend', { sessionId: 'work', session: work, text: '讨论 ThreadTail 上架预检和注入机制' })
+  await pOff.emit('session.turnEnded', { session: work, outcome: 'completed', durationMs: 1 })
+  assert.equal(await first(pOff, 'ThreadTail 上架预检和注入机制'), undefined)
+
+  // After 24h without a summary, local cues expire.
+  const pExp = load([], { sessions: [work], settings: { adaptive: true, dailyLimit: 1 } })
+  pExp.storage.get('state').spent = { day: '2026-12-26', count: 1 }
+  await pExp.hook('session.beforeSend', { sessionId: 'work', session: work, text: '讨论 ThreadTail 上架预检和注入机制' })
+  await pExp.emit('session.turnEnded', { session: work, outcome: 'completed', durationMs: 1 })
+  assert.match((await pExp.hook('session.beforeSend', {
+    sessionId: 'soon', session: session('soon', null, { agent: 'codex' }), text: 'ThreadTail 上架预检和注入机制',
+  })).attach[0].text, /id: work/)
+  await pExp.advance(25 * 60 * MINUTE)
+  assert.equal(await pExp.hook('session.beforeSend', {
+    sessionId: 'late', session: session('late', null, { agent: 'codex' }), text: 'ThreadTail 上架预检和注入机制',
+  }), undefined)
+})
+
+test('home page notes that reading original turns requires Kettu built-in MCP', async () => {
+  const p = load([LOGIN])
+  for (const [locale, pattern] of [['zh-CN', /Kettu 内置 MCP/], ['en', /Kettu’s built-in MCP/]]) {
+    const page = await p.hook('view.data', { view: 'home', params: {}, locale })
+    assert.match(JSON.stringify(page.blocks), pattern, locale)
+  }
+})

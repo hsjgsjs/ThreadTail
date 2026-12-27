@@ -257,3 +257,22 @@ test('mute records are bounded on save and cleaned after exclusion, forget or co
   await gone.hook('view.action', { view: 'home', action: 'forget', row: 'db', locale: 'en' })
   assert.deepEqual((await snapshot(gone)).muted, ['other'])
 })
+
+test('follow-up hints label cross-agent sources and never use in-memory local cues', async () => {
+  const fresh = session('fresh', '日常排查', { agent: 'antigravity' })
+  const p = load({
+    notes: [...corpus],
+    sessions: [...corpus.map(n => session(n.id, { title: n.title, projectKey: n.project, agent: 'codex~team' })), fresh],
+  })
+  // Record local cues for `fresh`, then finish a turn so it enters notes without a summary.
+  await p.hook('session.beforeSend', { sessionId: 'fresh', session: fresh, text: '排查 GraphQL 订阅断线和重试机制' })
+  await p.emit('session.turnEnded', { session: fresh, outcome: 'completed', durationMs: 1 })
+  // Mid-chat automatic follow-up stays strictly title-only (must not match via local cues).
+  assert.equal(await next(p, '检查一下 GraphQL 订阅断线和重试机制', 'active', { agent: 'claude-code' }), '')
+  // Cross-agent follow-up labels the source agent; same-agent omits it.
+  const cross = await next(p, '说回之前的 CSV 导出乱码', 'active', { agent: 'claude-code' })
+  assert.match(cross, /来自 codex~team，id: csv/)
+  const same = await next(p, '说回之前的 CSV 导出乱码', 'same-agent', { agent: 'codex~team' })
+  assert.match(same, /（id: csv）/)
+  assert.doesNotMatch(same, /来自/)
+})
