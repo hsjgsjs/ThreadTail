@@ -4,7 +4,7 @@
 
 <h1 align="center">拾话狐 ThreadTail</h1>
 
-<p align="center">在 Kettu 开场或聊到一半时，自然接上同一项目的近期对话，轻量低打扰，无需自建记忆库。</p>
+<p align="center">让 AI 在合适时参考同项目的近期对话，减少重复交代背景，轻量低打扰。</p>
 
 <p align="center">
   <a href="docs/GUIDE.zh-CN.md">完整中文指南</a> ·
@@ -15,7 +15,7 @@
   <a href="https://github.com/hsjgsjs/ThreadTail/issues/new/choose">反馈问题</a>
 </p>
 
-在网页版对话里随口提起昨天聊过的事，模型往往能自然接上；拾话狐把这种轻量化跨会话衔接带进 Kettu。昨天排查过 Redis 慢查询，今天在同项目开新会话可以直接说：
+在 ChatGPT、Claude 网页版里开启「参考历史对话」后，AI 在合适的场景下能顺手了解你近期聊过的话题和关注过的事；拾话狐把这种轻量的同项目近期对话参考带进 Kettu。昨天排查过 Redis 慢查询，今天在同项目开新会话时，可以直接说：
 
 > 继续昨天聊的 Redis
 

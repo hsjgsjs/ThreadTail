@@ -2,8 +2,8 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "threadtail",
   "displayName": "ThreadTail",
-  "version": "1.9.4",
-  "description": "Pick up recent project chats at any turn, no memory DB. Chinese-only semantics. Excerpts go to your light model by default and matched history to the current model.",
+  "version": "1.9.5",
+  "description": "Lets your agent reference relevant recent chats in the same project. Chinese-only semantics. Excerpts go to your light model by default and matched hints to the current model.",
   "author": {
     "name": "hsjgsjs",
     "url": "https://github.com/hsjgsjs"
@@ -23,8 +23,8 @@
         "zh-CN": "拾话狐 ThreadTail"
       },
       "description": {
-        "en": "Pick up recent project chats at any turn, no memory DB. Chinese-only semantics. Excerpts go to your light model by default and matched history to the current model.",
-        "zh-CN": "首句和会话中途都能衔接同项目近期对话，无需自建记忆库。语义召回目前仅支持中文；历史会话片段默认会发给轻量模型写摘要，命中线索（及按需回看原文）会发给当前会话模型。"
+        "en": "Lets your agent reference relevant recent chats in the same project. Chinese-only semantics. Excerpts go to your light model by default and matched hints to the current model.",
+        "zh-CN": "让 AI 在合适时参考同项目的近期对话，减少重复交代背景。语义召回目前仅支持中文；历史会话片段默认会发给轻量模型写摘要，命中线索（及按需回看原文）会发给当前会话模型。"
       },
       "permissions": [
         "sessions.summary",
