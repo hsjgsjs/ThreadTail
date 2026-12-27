@@ -46,6 +46,8 @@ Most of the time, just chat as usual. Common cues when you want more control:
 
 ## Getting started
 
+> **Early testers** — Kettu treats the old `recent-sessions` ZIP and the new `threadtail` ZIP as separate installations. When changing packages or installation sources, disable the old copy before enabling the new one. Check your settings to avoid duplicate hints and summary charges. Settings and notes may not carry over.
+
 Requires **Kettu 0.1.109** or later. No project is selected on first install, so nothing is read, sent, or attached until you opt in.
 
 **Before selecting projects in ThreadTail, check Kettu Settings › Agents › Model for lightweight tasks.** Kettu may select a model automatically—verify its availability, account, and pricing first. To control costs, choose **A specific model** and pick an inexpensive light model; if unsure, turn off **Write summaries** before saving.
@@ -85,3 +87,9 @@ To control initial usage yourself, leave **Write summaries** on and set **Summar
 | `background` | Check idle chats, prune expired notes, and clean up notes for deleted chats every 10 minutes |
 
 ThreadTail requests **no** direct network, file-system, or command-execution permissions. The lookup table at the end of the script holds static Chinese character vectors for local matching; see `THIRD_PARTY_NOTICES.txt` for model source and MIT license details.
+
+## Project and feedback
+
+[Source on GitHub](https://github.com/hsjgsjs/ThreadTail) · [Report a bug or suggest a feature](https://github.com/hsjgsjs/ThreadTail/issues/new/choose) · [Privacy and security reports](https://github.com/hsjgsjs/ThreadTail/blob/main/SECURITY.md)
+
+Use fictional titles and questions to reproduce an issue. Keep real conversations, session IDs, screenshots, account details and raw logs out of public issues.

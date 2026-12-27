@@ -24,6 +24,8 @@ def payload():
     files = {name: (PLUGIN / name).read_bytes() for name in FILES}
     manifest = json.loads(files['plugin.json'])
     listing = json.loads(files['.kettu/listing.json'])
+    if manifest.get('name') != 'threadtail':
+        raise ValueError('Changing the package name breaks ZIP upgrades. Expected threadtail.')
     version = manifest['version']
     if not re.fullmatch(r'\d+\.\d+\.\d+', version):
         raise ValueError('Expected a numeric major.minor.patch version')

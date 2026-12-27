@@ -1,5 +1,6 @@
 {
   "language": "en",
+  "homepage": "https://github.com/hsjgsjs/ThreadTail",
   "name": "ThreadTail",
   "description": "Natural cross-chat continuity in each project—no memory DB",
   "tags": [

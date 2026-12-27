@@ -40,7 +40,7 @@ node dev/recall.mjs all
 
 ## 维护者发布流程
 
-1. 在 `plugin/plugin.json` 核对版本和权限，保留内部名称 `recent-sessions`。更新版本记录、插件中英文说明和商店信息。确认上游许可证齐全。首次公开时，先确认仓库地址，配置 Issues 和私密报告入口，再填写清单的 `repository` 与商店的 `homepage`。
+1. 在 `plugin/plugin.json` 核对版本和权限，保留内部名称 `threadtail`，以便 ZIP 用户原位更新。更新版本记录、插件中英文说明和商店信息。确认上游许可证齐全。首次公开时，核对 `author`、`repository` 和商店的 `homepage`，配置 Issues 和私密报告入口并验证反馈链接。
 2. 运行上面的检查，再运行 `python3 dev/package.py`。安装包和 SHA-256 校验文件位于 `dist/`。这个脚本只允许加入规定的插件文件。
 3. 从干净副本试装，核验默认选项、隐私提示、反馈入口和多语言展示。请对 `plugin/` 运行 Kettu 的 `marketplace_check`。
 4. 推送通过检查的提交并等待 GitHub Actions 通过。用与清单一致的 `vX.Y.Z` 标签发布 GitHub Release，单独附上安装 ZIP 和对应的 `.sha256` 文件。源码归档用于审阅。

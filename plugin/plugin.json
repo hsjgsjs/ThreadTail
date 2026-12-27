@@ -1,10 +1,17 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
-  "name": "recent-sessions",
+  "name": "threadtail",
   "displayName": "ThreadTail",
-  "version": "1.9.1",
+  "version": "1.9.2",
   "description": "Pick up recent project chats at any turn, no memory DB. Chinese-only semantics. Excerpts go to your light model by default and matched history to the current model.",
+  "author": {
+    "name": "hsjgsjs",
+    "url": "https://github.com/hsjgsjs"
+  },
+  "homepage": "https://github.com/hsjgsjs/ThreadTail",
+  "repository": "https://github.com/hsjgsjs/ThreadTail",
   "license": "MIT",
+  "category": "productivity",
   "extensions": {
     "sh.kettu": {
       "format": 1,

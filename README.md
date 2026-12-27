@@ -10,7 +10,8 @@
   <a href="plugin/README.zh-CN.md">中文使用指南</a> ·
   <a href="plugin/README.md">English guide</a> ·
   <a href="CHANGELOG.md">版本记录</a> ·
-  <a href="CONTRIBUTING.md">参与开发</a>
+  <a href="CONTRIBUTING.md">参与开发</a> ·
+  <a href="https://github.com/hsjgsjs/ThreadTail/issues/new/choose">反馈问题</a>
 </p>
 
 在网页版对话里随口提起昨天聊过的事，模型往往能自然接上；拾话狐把这种轻量化跨会话衔接带进 Kettu。昨天排查过 Redis 慢查询，今天在同项目开新会话可以直接说：
@@ -25,7 +26,9 @@
 
 ## 安装与第一次使用
 
-1. 需要 **Kettu 0.1.109** 或更高版本。下载本仓库并解压，在 Kettu 市场添加本地插件时选择 [`plugin/`](plugin/) 文件夹；使用打包好的安装 ZIP 时可直接选择该文件。
+> **从测试版升级**　早期 ZIP 的内部名称是 `recent-sessions`，首个公开版改为 `threadtail`。Kettu 会把这两种 ZIP 视为不同安装。从文件夹、GitHub 或市场切换安装来源时，也不要假定配置和摘要会自动迁移。请先停用旧版，核对新版的项目和费用设置，再决定是否移除旧版。避免同时启用两份插件。
+
+1. 需要 **Kettu 0.1.109** 或更高版本。从 [GitHub Releases](https://github.com/hsjgsjs/ThreadTail/releases) 下载 `threadtail-版本号.zip`，在 Kettu 市场添加本地插件时选择此文件。使用源码时，请解压后选择 [`plugin/`](plugin/) 文件夹。
 2. 确认权限并打开「拾话狐 ThreadTail」。初次安装默认不勾选任何项目。
 3. **勾选项目前，先检查「Kettu 设置 › 智能体 › 轻量任务的模型」**。保存后可能立即补写摘要；即使未手动配置，Kettu 也可能自动选择模型，请先确认可用性与价格。
 4. 不确定费用或只想用标题匹配时，请先关闭「生成摘要」，再勾选项目并保存。随后试试下表中的常见用法：
@@ -57,7 +60,7 @@
 
 ## 反馈与参与
 
-在本仓库的 **Issues → New issue** 中可以选择「召回效果」「问题报告」或「功能建议」。若出现漏召回或误关联，请用虚构的旧标题和新问题复现，**不要上传真实会话、会话 ID、截图、密钥或原始日志**。涉及数据泄露或安全问题，请使用[私密报告方式](SECURITY.md)。
+在 [GitHub Issues](https://github.com/hsjgsjs/ThreadTail/issues/new/choose) 中可以选择「召回效果」「问题报告」或「功能建议」。若出现漏召回或误关联，请用虚构的旧标题和新问题复现，**不要上传真实会话、会话 ID、截图、密钥或原始日志**。涉及数据泄露或安全问题，请使用[私密报告方式](SECURITY.md)。
 
 开发者可在仓库根目录运行以下离线检查（全部使用模拟会话和本地测试工具，不调用付费模型）：
 
