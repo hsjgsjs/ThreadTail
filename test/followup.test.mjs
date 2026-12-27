@@ -1,0 +1,200 @@
+// Synthetic multi-turn sessions. No model calls or conversation reads are allowed.
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import path from 'node:path'
+import { loadPlugin } from '../vendor/plugin-api/testing.mjs'
+
+const now = Date.UTC(2026, 11, 26, 10)
+const folder = path.resolve(import.meta.dirname, '../plugin')
+const session = (id, more = {}) => ({
+  id, title: null, projectKey: 'lab', origin: 'user', state: 'ready', lastTurn: null, agent: 'codex',
+  createdAt: now, updatedAt: now, ...more,
+})
+const lastTurn = { outcome: 'completed', endedAt: now, durationMs: 10, changedFiles: 0 }
+const note = (id, title, summary = '不应泄露的摘要', extra = {}) => ({
+  id, project: 'lab', title, summary, words: '', at: now - 3600000, turn: 1, dirty: false, tries: 0, ...extra,
+})
+const db = note('db', 'Redis 登录接口限流', '已启用滑动窗口')
+const csv = note('csv', 'CSV 导出乱码', '加上字节顺序标记')
+const manual = note('manual', '手动摘要的补位与超额确认')
+const cold = note('cold', '冬季保暖衣物', '出门穿上厚外套以免着凉。', { words: '低温防寒, 御寒衣服, 防冻' })
+const corpus = [db, csv, manual, cold]
+const load = ({ notes = corpus, state = {}, ...rest } = {}) => loadPlugin(folder, {
+  now, storage: { state: { projects: { lab: 'Lab' }, notes: Object.fromEntries(notes.map(n => [n.id, n])), ...state } },
+  sessions: notes.map(n => session(n.id, { title: n.title, projectKey: n.project })),
+  sessionsRead: () => assert.fail('no raw history'), modelsAsk: () => assert.fail('no model request'), ...rest,
+})
+const say = async (p, text, id = 'active', more = {}) =>
+  (await p.hook('session.beforeSend', { sessionId: id, session: session(id, more), text }))?.attach?.[0]?.text ?? ''
+const next = (p, text, id = 'active', more = {}) => say(p, text, id, { lastTurn, ...more })
+const end = (p, id = 'active') => p.emit('session.turnEnded', { session: session(id, { lastTurn, title: '当前对话' }), outcome: 'completed', durationMs: 10 })
+const ids = h => [...h.matchAll(/id: ([\w-]+)/g)].map(m => m[1])
+const snapshot = async p => { await p.advance(0); return p.storage.get('state') }
+
+test('a late topic gets just one title across agents, no summaries, keywords or extra list', async () => {
+  for (const agent of ['claude-code', 'codex', 'antigravity', 'unknown']) {
+    const p = load()
+    assert.equal(await say(p, '你好'), '')
+    await end(p)
+    const h = await next(p, '再检查一下手动摘要的补位与超额确认', 'active', { agent })
+    assert.deepEqual(ids(h), ['manual'], agent)
+    assert.doesNotMatch(h, /不应泄露的摘要|更早的会话|list_sessions/)
+    assert.match(h, /read_session_history/)
+    assert.match(h, /call_kettu_tool/)
+    assert.match(h, /不执行/)
+    assert.equal(p.questions.length, 0)
+  }
+})
+
+test('history cues work for a named topic, explicit title or date in Chinese and English', async () => {
+  for (const [q, target] of [
+    ['之前讨论的 Redis 呢？', 'db'], ['上次那个 Redis 呢', 'db'], ['说回之前的 CSV 导出乱码', 'csv'],
+    ['继续「手动摘要的补位与超额确认」', 'manual'], ['resume the Redis discussion', 'db'],
+    ['what about Redis from our previous chat?', 'db'], ['继续今天的 Redis', 'db'],
+  ]) {
+    const h = await next(load(), q)
+    assert.deepEqual(ids(h), [target], q)
+    assert.doesNotMatch(h, /不应泄露|已启用|字节顺序标记/)
+  }
+})
+
+test('plain control messages, progress nudges, pasted output and weak semantic guesses stay quiet', async () => {
+  const p = load({ notes: [cold, db, csv, note('x', '修复一下'), note('y', '进度如何')] })
+  for (const q of ['继续', '继续吧', '可以', '好的，继续', '修复一下', '进入下一个阶段', '继续下一步',
+    '进度如何？', '目前怎么样了', '上次的那个方案', 'go on', 'continue', 'Redis 怎么配', '天冷了穿啥抗冻',
+    '> Redis 登录接口限流', '```log\nCSV 导出乱码\n```', '[tool: shell]\nCSV 导出乱码',
+    'a'.repeat(700) + ' Redis 登录接口限流']) {
+    assert.equal(await next(p, q), '', q)
+  }
+})
+
+test('ordinary later requests need title evidence, never a match in a private summary alone', async () => {
+  const p = load({ notes: [note('other', '旅游攻略', '数据库索引和查询性能')] })
+  assert.equal(await next(p, '检查数据库索引和查询性能'), '')
+})
+
+test('a single shared keyword or a paraphrase cannot trigger a later suggestion on its own', async () => {
+  const lease = note('lease', '租房合同押金条款', '退租后押金有争议', { words: '合同漏洞, 押金不退' })
+  const p = load({ notes: [lease, cold, db] })
+  for (const q of ['上次审计报的那个漏洞补了没', '上次天冷了穿啥抗冻', '继续写代码', '接着讨论漏洞']) {
+    assert.equal(await next(p, q), '', q)
+  }
+  assert.deepEqual(ids(await next(p, '上次说的押金呢')), ['lease'])
+})
+
+test('removing either endpoint clears the corresponding deduplication pair', async () => {
+  for (const row of ['active', 'csv']) {
+    const p = load()
+    await next(p, 'CSV 导出乱码')
+    assert.deepEqual((await snapshot(p)).links, [['active', 'csv']])
+    await p.hook('view.action', { view: 'home', action: 'forget', row, locale: 'en' })
+    assert.deepEqual((await snapshot(p)).links, [])
+  }
+})
+
+test('no repeated suggestions or rotation through lower-ranked alternatives on a repeated question', async () => {
+  const p = load({ notes: [db, note('old', 'Redis 登录接口限流旧版'), csv], settings: { maxAttach: 1 } })
+  const q = 'Redis 登录接口限流'
+  const first = await say(p, q)
+  assert.equal(ids(first).length, 1)
+  await end(p)
+  assert.equal(await next(p, q), '')
+  assert.deepEqual(ids(await next(p, '说回之前的 CSV 导出乱码')), ['csv'])
+  await end(p)
+  assert.equal(await next(p, 'CSV 导出乱码'), '')
+  const reloaded = load({ state: await snapshot(p) })
+  assert.equal(await next(reloaded, q), '')
+  assert.equal(await next(reloaded, 'CSV 导出乱码'), '')
+  assert.deepEqual(ids(await next(reloaded, 'CSV 导出乱码', 'another')), ['csv'])
+})
+
+test('an explicit request can repeat a hint, use summaries and widen the search on a later turn', async () => {
+  const p = load({ settings: { followUp: false, maxAttach: 2, titles: 1 } })
+  assert.ok((await say(p, 'Redis 登录接口限流')).includes('已启用滑动窗口'))
+  assert.equal(await next(p, 'CSV 导出乱码'), '')
+  for (const q of ['[回忆] 继续「Redis 登录接口限流」', '【回忆】继续「Redis 登录接口限流」', '[recall] resume "Redis 登录接口限流"']) {
+    assert.match(await next(p, q), /已启用滑动窗口.*id: db/)
+  }
+  const h = await next(p, '[回忆]')
+  assert.equal(ids(h).length, 2)
+  assert.match(h, /更早的会话标题/)
+  assert.equal(await next(p, '[回忆] 不要参考之前的会话'), '')
+})
+
+test('the switch is independent, changes immediately and never repeats the fixed first-turn list', async () => {
+  const p = load()
+  await say(p, '你好')
+  await p.setSetting('followUp', false)
+  assert.equal(await next(p, '继续「CSV 导出乱码」'), '')
+  await p.setSetting('followUp', true)
+  assert.deepEqual(ids(await next(p, '继续「CSV 导出乱码」')), ['csv'])
+  await p.setSetting('attach', false)
+  assert.equal(await next(p, '[回忆] 继续「Redis 登录接口限流」'), '')
+  const fixed = load({ settings: { adaptive: false } })
+  assert.equal(await next(fixed, '登录接口限流'), '')
+  assert.ok(await next(fixed, '[recall] CSV export'))
+  const strict = load({ settings: { onlyRelated: true } })
+  assert.equal(await next(strict, '[回忆] 不相关的事情'), '')
+  assert.equal(await next(strict, '上次那个 Redis 呢'), '')
+  assert.match(await next(strict, 'Redis 登录接口限流'), /id: db/)
+})
+
+test('a refusal stops automatic follow-ups in this chat, explicit recall stays available', async () => {
+  const p = load()
+  assert.equal(await say(p, '不要参考之前的会话，开始新任务'), '')
+  assert.equal(await next(p, 'Redis 登录接口限流'), '')
+  assert.match(await next(p, '[回忆] 继续「CSV 导出乱码」'), /id: csv/)
+  assert.equal(await next(p, 'Redis 登录接口限流'), '')
+  assert.match(await next(p, 'Redis 登录接口限流', 'other'), /id: db/)
+  const reloaded = load({ state: await snapshot(p) })
+  assert.equal(await next(reloaded, 'Redis 登录接口限流'), '')
+  assert.equal(await next(reloaded, '[临时] 继续「CSV 导出乱码」'), '')
+  assert.equal(await next(reloaded, '[回忆] Redis 登录接口限流'), '')
+})
+
+test('current, excluded, archived, forgotten and other-project sessions cannot be disclosed', async () => {
+  const notes = [...corpus, note('other', '插件打包上架', '', { project: 'elsewhere' })]
+  const p = load({ notes, state: { excluded: ['csv'], forgotten: ['manual'] },
+    sessions: notes.map(n => session(n.id, { title: n.title, projectKey: n.project, archived: n.id === 'cold' })) })
+  for (const n of notes) {
+    assert.equal(await next(p, '[回忆] 继续「' + n.title + '」', 'db'), '')
+  }
+  assert.equal(await next(p, '[回忆] CSV', 'manual'), '')
+  assert.equal(await next(p, '[回忆] CSV', 'csv'), '')
+  assert.equal(await next(p, '[回忆] CSV', 'x', { origin: 'subagent' }), '')
+  assert.equal(await next(p, '[回忆] CSV', 'x', { projectKey: 'no' }), '')
+})
+
+test('manual hints also deduplicate automatic hints and no new prompt text goes to storage', async () => {
+  const p = load({ settings: { attachSummary: false } })
+  const h = await next(p, '[回忆] 继续「CSV 导出乱码」')
+  assert.deepEqual(ids(h), ['csv'])
+  assert.doesNotMatch(h, /字节顺序标记/)
+  assert.equal(await next(p, 'CSV 导出乱码，标记 PRIVATE_TEST_TEXT'), '')
+  assert.doesNotMatch(JSON.stringify(await snapshot(p)), /PRIVATE_TEST_TEXT|call_kettu_tool/)
+})
+
+test('later checks respect settings and forget actions changed during a metadata lookup', async () => {
+  for (const change of ['switch', 'forget', 'exclude']) {
+    let release, start
+    const gate = new Promise(resolve => { release = resolve })
+    const ready = new Promise(resolve => { start = resolve })
+    const p = load({ sessionsList: async () => { start(); await gate; return [session('db', { title: db.title })] } })
+    const pending = next(p, 'Redis 登录接口限流')
+    await Promise.race([ready, pending.then(() => assert.fail('lookup was not started'))])
+    if (change === 'switch') {
+      p.setSetting('followUp', false)
+      await p.emit('settings.changed', { key: 'followUp', secret: false, value: false })
+    }
+    if (change === 'forget') await p.hook('view.action', { view: 'home', action: 'forget', row: 'active', locale: 'en' })
+    if (change === 'exclude') await next(p, '[no-memory] ignore')
+    release()
+    assert.equal(await pending, '', change)
+  }
+})
+
+test('concurrent same-topic lookups cannot both add the same chat', async () => {
+  const p = load()
+  const results = await Promise.all([next(p, 'CSV 导出乱码'), next(p, 'CSV 导出乱码')])
+  assert.equal(results.filter(Boolean).length, 1)
+})

@@ -100,6 +100,27 @@ async function scenario(size, stress = false) {
       }
     }
     assert.equal(calls, times.length)
+    const laterTimes = []
+    const follow = async (id, text) => {
+      const lastTurn = { outcome: 'completed', endedAt: Date.now(), durationMs: 1, changedFiles: 0 }
+      const before = performance.now()
+      const result = await vm.hook('session.beforeSend', { session: { ...base, id, lastTurn }, sessionId: id, text })
+      laterTimes.push(performance.now() - before)
+      assert.deepEqual(result.errors, [])
+      assert.deepEqual(errors, [])
+      return result.answers[0]?.attach?.[0]?.text ?? ''
+    }
+    assert.equal(await follow('q0', '继续'), '')
+    assert.equal(calls, times.length)
+    if (settings.semantic && !stress) {
+      assert.equal(await follow('q0', '继续「冬季保暖衣物」'), '')
+      assert.match(await follow('q0', '[回忆] 继续「冬季保暖衣物」'), /id: item0/)
+    }
+    const fresh = await follow('later', '再检查冬季保暖衣物')
+    assert.match(fresh, /id: item0/)
+    assert.doesNotMatch(fresh, /外套|防冻|更早的会话/)
+    checkGateway(fresh, 'item0')
+    assert.equal(await follow('later', '冬季保暖衣物'), '')
     // Kettu delivers settings.changed to active scripts outside manifest.events.
     // Check the same warm instance, including a second change back to its default.
     if (settings.semantic && !stress) {
@@ -119,7 +140,7 @@ async function scenario(size, stress = false) {
     console.log({ version: manifest.version, size, stress, deadlineMs: DEFAULT_LIMITS.beforeSendMs,
       startup: round(startup), first: round(times[0]), warmMedian: round(times.slice(1).sort((a, b) => a - b)[4]),
       firstReads: settingReads[0], warmReads: Math.max(...settingReads.slice(1)),
-      maxMs: round(Math.max(...times)), runs: times.length })
+      maxMs: round(Math.max(...times)), runs: times.length, followMaxMs: round(Math.max(...laterTimes)) })
   } finally { vm.dispose() }
 }
 // A full inbox can hide old chats from the first page. Exercise real host

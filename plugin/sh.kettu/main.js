@@ -1,7 +1,7 @@
 // @ts-check
 /// <reference path="../../vendor/plugin-api/index.d.ts" />
 
-// Project-scoped first-message hints. Match on device, then read the original session only on demand.
+// Project-scoped initial and on-demand hints. Match on device, then read the original session only on demand.
 // Plain titles are the fallback. A generated summary never supersedes the current request.
 
 const MINUTE = 60_000
@@ -44,7 +44,7 @@ const RARE = 0.1
  * @property {string} project
  * @property {string} title
  * @property {string} summary
- * @property {string} [words] Other ways to ask about it: only compared with a first message, never attached.
+ * @property {string} [words] Other ways to ask about it, used for local matching only.
  * @property {number} at When it last did something.
  * @property {number} turn The last turn the summary covers.
  * @property {boolean} dirty Whether something happened since the summary.
@@ -57,6 +57,8 @@ const RARE = 0.1
  * @typedef {object} State
  * @property {Record<string, Note>} notes
  * @property {string[]} seen Sessions whose first message has passed, the latest last.
+ * @property {[string, string][]} links Recent receiving chat and suggested chat ID pairs.
+ * @property {string[]} muted Chats that declined automatic recall. An explicit request can still look up history.
  * @property {string[]} excluded Opaque ids of sessions explicitly excluded from this plugin.
  * @property {string[]} forgotten Sessions the user removed from the list.
  * @property {{ day: string, count: number }} spent
@@ -82,7 +84,7 @@ function load() {
     (kept) => {
       /** @type {State} */
       const state = {
-        notes: {}, seen: [], forgotten: [], excluded: [],
+        notes: {}, seen: [], forgotten: [], excluded: [], links: [], muted: [],
         spent: { day: '', count: 0 }, projects: {}, filled: [], trouble: '',
         .../** @type {Partial<State> | null} */ (kept),
       }
@@ -104,7 +106,14 @@ function load() {
   )
   return loading
 }
-const save = async () => kettu.call('storage.set', 'state', await load())
+async function save() {
+  const state = await load()
+  if (state.links.length) {
+    const removed = new Set([...state.forgotten, ...state.excluded])
+    state.links = state.links.filter(([to, from]) => !removed.has(to) && !removed.has(from) && !!state.notes[from])
+  }
+  await kettu.call('storage.set', 'state', state)
+}
 
 /** @param {string} key @param {number} fallback */
 async function number(key, fallback) {
@@ -118,7 +127,7 @@ async function on(key, fallback) {
 }
 
 // Cache ranking preferences only. Read disclosure controls directly on every
-// first message and before sending any model request.
+// message that could recall history and before sending any model request.
 /** @type {Map<string, Promise<number | boolean>>} */
 const ranking = new Map()
 let preferenceRevision = 0
@@ -212,6 +221,7 @@ async function prune() {
     kept[note.id] = note
   }
   const removed = total !== Object.keys(state.notes).length
+  if (removed) state.links = state.links.filter(([to]) => !state.notes[to] || !!kept[to])
   state.notes = kept
   state.seen = state.seen.slice(-500)
   state.forgotten = state.forgotten.slice(-500)
@@ -270,6 +280,7 @@ async function verify(state, note, attempt) {
     if (attempt) attempt.reason = gone ? 'gone' : 'unreadable'
     if (gone && current(state, note)) {
       delete state.notes[note.id]
+      state.links = state.links.filter(([to]) => to !== note.id)
       previous.delete(note)
       vectors.delete(note)
       // Outstanding confirmations may still hold this object until the next refresh.
@@ -1012,6 +1023,7 @@ function hint(notes, earlier, zh, kind) {
     : ` If unlisted, use ${gateway} if available, substituting the selected ID. If needed history is unavailable, say so briefly. Do not guess.`
   let room = ATTACH_CHARS - Array.from(first + last).length - 2
   const lines = []
+  const ids = []
   for (const { id, title, summary, at } of notes) {
     const time = kind === 'resume' ? stamp(at) : ago(at, zh)
     const line = zh
@@ -1021,6 +1033,7 @@ function hint(notes, earlier, zh, kind) {
     if (size > room) break
     room -= size
     lines.push(line)
+    ids.push(id)
   }
   if (lines.length === 0) return null
   let left = TITLES_CHARS
@@ -1037,7 +1050,7 @@ function hint(notes, earlier, zh, kind) {
         : `Titles of earlier sessions; when you need one, list_sessions finds its id by the title: ${titles.join('; ')}`,
     )
   }
-  return [first, ...lines, last].join('\n')
+  return { text: [first, ...lines, last].join('\n'), ids }
 }
 
 /**
@@ -1066,7 +1079,7 @@ async function available(state, project, except, summaries, quoted, days, count)
     const at = Math.max(note.at, s.lastTurn?.endedAt ?? 0)
     const active = busy(s)
     const detail = summaries && at === note.at && !note.dirty && !active
-    return [{ ...note, at, active, title, fullTitle, summary: detail ? note.summary : '', words: detail ? note.words : '' }]
+    return [{ ...note, source: note, at, active, title, fullTitle, summary: detail ? note.summary : '', words: detail ? note.words : '' }]
   }).sort((a, b) => b.at - a.at)
 }
 
@@ -1090,43 +1103,100 @@ function distinct(notes) {
   return kept
 }
 
+// Replayed IDs are scoped to the receiving chat. Never store the prompt or the
+// generated hint, and never replace an already shown winner with a weaker match.
+const MAX_LINKS = 1500
+
+/** @param {State} state @param {string} id @param {string[]} ids */
+function rememberHints(state, id, ids) {
+  for (const source of ids) {
+    if (!state.links.some(([to, from]) => to === id && from === source)) state.links.push([id, source])
+  }
+  if (state.links.length > MAX_LINKS) state.links = state.links.slice(-MAX_LINKS)
+}
+
+/** @param {string} query @param {ReturnType<typeof continuation>} intent */
+function followCandidate(query, intent) {
+  // Bare continuations in a running conversation refer to this conversation.
+  if (intent?.bare && !intent.range) return false
+  if (query.length > 180 || /^(?:>|\[tool:|\[command:)|(?:\x60{3}|~~~)/i.test(query)) return false
+  if (intent?.title || intent?.range) return true
+  const words = new Set(terms(intent?.topic || query).filter(t => t && !VAGUE.has(t)))
+  // A named reference can be short. Ordinary text needs independent title evidence.
+  return words.size >= (intent ? 1 : 2)
+}
+
 kettu.on('session.beforeSend', async ({ sessionId, session, text }) => {
   const started = Date.now()
   const state = await load()
   if (!session || session.origin !== 'user' || !(keyOf(session) in state.projects)) return
   if (state.excluded.includes(sessionId)) return
-  // Explicit opt-out applies to the whole session. Kettu still sees and keeps the original message.
-  if (TEMPORARY.test(text ?? '')) {
+  if (TEMPORARY.test(text ?? '') || TEMPORARY.test(session.title ?? '')) {
     exclude(state, sessionId)
     await save()
     return
   }
-  if (state.seen.includes(sessionId) || state.forgotten.includes(sessionId)) return
-  state.seen.push(sessionId)
-  if (state.seen.length > 500) state.seen = state.seen.slice(-500)
-  // Not awaited: Kettu gives this half a second, and the answer does not depend on it.
-  save().catch((error) => console.warn(`Could not save: ${error}`))
-  // A session from before the plugin was there has had its first message.
-  if (session.lastTurn || state.notes[sessionId] || !text) return
-  const input = text.replace(ATTACHED, '')
-  const start = Array.from(input.slice(0, QUERY_CHARS * 2)).slice(0, QUERY_CHARS).join('').trim()
-  const browse = /^\s*(?:\[回忆\]|【回忆】|\[recall\])/i.test(start)
-  const query = start.replace(/^(?:\[回忆\]|【回忆】|\[recall\])/i, '').trim()
-  if (!start || declines(input)) return
-  const intent = continuation(query, browse, started)
-  const project = keyOf(session)
+  if (state.forgotten.includes(sessionId)) return
+  const seen = state.seen.includes(sessionId)
+  const later = !!(seen || session.lastTurn || state.notes[sessionId])
+  if (!seen) {
+    state.seen.push(sessionId)
+    if (state.seen.length > 500) state.seen = state.seen.slice(-500)
+  }
+  let changed = !seen
+  try {
+    if (!text) return
+    const input = text.replace(ATTACHED, '')
+    const start = Array.from(input.slice(0, QUERY_CHARS * 2)).slice(0, QUERY_CHARS).join('').trim()
+    if (!start) return
+    const prefix = /^(?:\[回忆\]|【回忆】|\[recall\])/i
+    const browse = prefix.test(start)
+    if (declines(input)) {
+      if (!state.muted.includes(sessionId)) {
+        state.muted.push(sessionId)
+        changed = true
+      }
+      return
+    }
+    const follow = later && !browse
+    const query = start.replace(prefix, '').trim()
+    const intent = continuation(query, browse, started)
+    if (follow && (state.muted.includes(sessionId) || !followCandidate(query, intent))) return
+    const match = await matchHint(state, keyOf(session), sessionId, query, intent, started, browse, follow, /[\u3400-\u9fff]/.test(start))
+    if (!match || !currentReceiver(state, sessionId, keyOf(session)) || match.revision !== preferenceRevision) return
+    if (match.selected.some(n => !n || !current(state, n))) return
+    if (follow && (state.muted.includes(sessionId) || state.links.some(([to, from]) => to === sessionId && from === match.ids[0]))) return
+    rememberHints(state, sessionId, match.ids)
+    changed = true
+    return { attach: [{ title: match.title, text: match.text }] }
+  } finally {
+    // Keep storage off the hook's critical path. In-memory deduplication is synchronous.
+    if (changed) save().catch(error => console.warn(`Could not save: ${error}`))
+  }
+})
+
+/** @param {State} state @param {string} id @param {string} project */
+const currentReceiver = (state, id, project) => project in state.projects && !state.excluded.includes(id) && !state.forgotten.includes(id)
+
+/** @param {State} state @param {string} project @param {string} sessionId @param {string} query
+ * @param {ReturnType<typeof continuation>} intent @param {number} started
+ * @param {boolean} browse @param {boolean} follow @param {boolean} zh */
+async function matchHint(state, project, sessionId, query, intent, started, browse, follow, zh) {
   const revision = preferenceRevision
-  const [attach, summaries, show, keywords, max, strict, adaptive, titles, semantic, days, count] = await Promise.all([
+  const [attach, summaries, show, keywords, max, strict, adaptive, titles, semantic, days, count, allowFollow] = await Promise.all([
     on('attach', true), on('summarize', true), on('attachSummary', true), on('matchKeywords', true),
     preference('maxAttach', 2), preference('onlyRelated', false), preference('adaptive', true),
     preference('titles', TITLES), preference('semantic', true), preference('keepDays', 14), preference('keepCount', 30),
+    follow ? on('followUp', true) : false,
   ])
-  if (!attach || preferenceRevision !== revision) return
+  if (!attach || (follow && (!adaptive || !allowFollow)) || preferenceRevision !== revision) return
   let notes = await available(state, project, sessionId, summaries, !!intent?.title, days, count)
-  if (preferenceRevision !== revision || !(project in state.projects) || state.excluded.includes(sessionId) || !notes.length) return
+  if (preferenceRevision !== revision || !currentReceiver(state, sessionId, project) || !notes.length) return
+  const sources = new Map(notes.map(n => [n.id, n.source]))
   for (const note of notes) {
-    if (!show) note.summary = ''
-    if (!keywords) note.words = ''
+    // Without an explicit history cue, only the live title can justify an interruption.
+    if (!show || (follow && !intent)) note.summary = ''
+    if (!keywords || (follow && !intent)) note.words = ''
   }
   const range = intent?.range
   if (range) {
@@ -1153,11 +1223,11 @@ kettu.on('session.beforeSend', async ({ sessionId, session, text }) => {
   }
   const recent = notes.filter((note) => note.at >= started - RECENT)
   const wide = !intent && !strict && (!adaptive || browse)
-  const useSemantic = semantic && adaptive && !strict && !browse
+  const useSemantic = semantic && adaptive && !strict && !browse && !follow
   /** @type {Note[]} */
   let chosen = []
   let weak = false
-  const progress = !intent && adaptive && !strict && !browse ? progressTitles(query, recent) : null
+  const progress = !follow && !intent && adaptive && !strict && !browse ? progressTitles(query, recent) : null
   if (progress) {
     chosen = progress
     weak = true
@@ -1184,11 +1254,18 @@ kettu.on('session.beforeSend', async ({ sessionId, session, text }) => {
       }
     }
     if (!chosen.length) {
-      const { sure, maybe, matches } = related(topic, notes, useSemantic)
+      const { sure, maybe, matches } = related(topic, notes, useSemantic || follow)
       chosen = sure
       if (wide) {
         const guesses = sure.length ? [] : maybe.slice(0, Math.floor(max / 2))
         chosen = [...sure, ...guesses, ...(browse ? notes : recent)]
+      } else if (follow) {
+        // A short "previous Redis chat" may have one distinctive title term.
+        // A generated synonym or a semantic guess alone is never enough here.
+        if (!strict && !sure.length && intent && (subject || range || HISTORY.test(normalized(query)) || /^resume\b/i.test(query))) {
+          const anchored = maybe.filter(n => matches.get(n)?.some(t => !VAGUE.has(t) && containsName(n.title, t)))
+          if (anchored.length === 1) chosen = anchored
+        }
       } else if (!strict && !sure.length) {
         // A named subject never falls back to the latest unrelated session.
         weak = true
@@ -1200,16 +1277,18 @@ kettu.on('session.beforeSend', async ({ sessionId, session, text }) => {
       }
     }
   }
-  const named = distinct(chosen).slice(0, max)
+  const named = distinct(chosen).slice(0, follow ? 1 : max)
   if (!named.length) return
   const earlier = wide && titles
     ? distinct([...named, ...(browse ? notes : recent)]).slice(named.length, named.length + titles)
     : []
-  const zh = /[\u3400-\u9fff]/.test(start)
-  const kind = intent ? 'resume' : weak ? 'weak' : wide ? 'normal' : 'strong'
-  const said = hint(weak ? named.map((n) => ({ ...n, summary: '' })) : named, earlier, zh, kind)
-  if (said) return { attach: [{ title: zh ? '近期会话线索' : 'Recent chat hints', text: said }] }
-})
+  const kind = follow ? 'weak' : intent ? 'resume' : weak ? 'weak' : wide ? 'normal' : 'strong'
+  const result = hint(weak || follow ? named.map(n => ({ ...n, summary: '' })) : named, earlier, zh, kind)
+  if (result) {
+    const selected = [...named, ...earlier].map(n => sources.get(n.id))
+    return { ...result, revision, selected, title: zh ? '近期会话线索' : 'Recent chat hints' }
+  }
+}
 
 // Noting -------------------------------------------------------------------------------------------
 
@@ -1688,12 +1767,12 @@ function firstUse(zh, fillCount, left) {
 const BEFORE_YOU_TURN_IT_ON = {
   zh:
     '本插件只做近期同项目对话的轻量衔接，不读写 Kettu 原生记忆。仅对勾选项目记录线索；保存后会补入近期标题，若开启摘要还会自动处理近期已闲置会话（默认每项目补写最近 5 条）。\n' +
-    '【历史会话会发给两类模型】① 生成摘要（默认开启）会把历史会话标题和脱敏片段发给 Kettu 配置的轻量模型；② 新会话首句命中时，旧标题、ID 和可用摘要会发给新会话的模型，智能体按需回看时原会话历史也会进入新会话上下文。原会话、轻量模型与新会话可能分属不同服务商，已发出内容无法撤回。\n' +
-    '不想调用小模型可先关闭「生成摘要」改用纯标题；首句用 [回忆] 扩大范围，用 [临时] 跳过本次会话（Kettu 仍保留对话）。插件会保留排除 ID 以防重新导入。\n' +
+    '【历史会话会发给两类模型】① 生成摘要（默认开启）会把历史会话标题和脱敏片段发给 Kettu 配置的轻量模型；② 首句或手动召回可将旧标题、ID 和摘要发给当前模型，中途自动召回只附标题和 ID。智能体按需回看时原文也会进入当前上下文。原会话、轻量模型与当前会话可能分属不同服务商，已发出内容无法撤回。\n' +
+    '不想调用小模型可先关闭「生成摘要」改用纯标题；任意普通消息可用 [回忆] 扩大范围，用 [临时] 跳过本次会话（Kettu 仍保留对话）。插件会保留排除 ID 以防重新导入。\n' +
     '常见密钥、鉴权头、Cookie、邮箱、手机号和身份证号会尝试隐去，但不保证全部认出；涉密项目请不要勾选。笔记以明文存在本机，没有加密；插件未申请联网权限。',
   en:
     'ThreadTail handles lightweight continuity for recent chats in selected projects and never reads or changes Kettu’s Memory. Saving imports recent titles and, when summaries are on, processes idle chats (up to 5 per project by default).\n' +
-    'Past chats go to two models: (1) With summaries on (default), titles and redacted history excerpts are sent to your configured light model; (2) On a first-message match, older titles, IDs, and summaries go to the new chat’s model—and if the agent checks details, original past turns also enter the new chat’s model context. Providers may differ, and sent data cannot be recalled.\n' +
+    'Past chats go to two models: (1) With summaries on (default), titles and redacted history excerpts are sent to your configured light model; (2) First messages and [recall] can send titles, IDs and summaries to the current model. Automatic follow-ups send a title and ID only. The agent may also read original turns into this context. Providers may differ, and sent data cannot be recalled.\n' +
     'Disable summaries for titles only. Use [recall] to widen search or [no-memory] to exclude a chat (Kettu still keeps it). Exclusion IDs stay to prevent re-import.\n' +
     'Redaction is incomplete—avoid confidential projects. Local notes are unencrypted. No network permission.',
 }
