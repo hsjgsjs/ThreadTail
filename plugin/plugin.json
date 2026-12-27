@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "recent-sessions",
   "displayName": "ThreadTail",
-  "version": "1.8.1",
+  "version": "1.8.2",
   "description": "New chats pick up recent project chats—no memory DB. Chinese-only semantics; history excerpts go to your light model (default) and matched history to the new chat’s model.",
   "license": "MIT",
   "extensions": {
@@ -164,8 +164,8 @@
             "zh-CN": "生成摘要"
           },
           "description": {
-            "en": "Send excerpts to the light model after idle time or on manual confirmation. Charges may apply. Off disables generation and use of stored summaries and keywords without deleting them.",
-            "zh-CN": "会话闲置后或手动确认时，将片段发给轻量模型，可能产生费用。关闭后只用标题，旧摘要和关键词保留在本机，可单独清除。"
+            "en": "Check Kettu Settings › Agents › Model for lightweight tasks first. Sending excerpts may incur charges. Off uses titles only and keeps stored summaries and keywords.",
+            "zh-CN": "请先在「Kettu 设置 › 智能体 › 轻量任务的模型」核对模型和价格。自动或手动生成摘要会发送对话片段，可能产生费用。关闭后只用标题，旧摘要和关键词保留在本机。"
           },
           "default": true
         },

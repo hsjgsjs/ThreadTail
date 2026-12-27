@@ -1483,15 +1483,41 @@ function options(found, zh) {
   })
 }
 
+// This is Kettu's own preference. The plugin cannot preflight its model or price.
+const MODEL_PATH = {
+  zh: 'Kettu 设置 › 智能体 › 轻量任务的模型',
+  en: 'Kettu Settings › Agents › Model for lightweight tasks',
+}
+
+/** @param {boolean} zh @param {number} fillCount @param {number} left */
+function firstUse(zh, fillCount, left) {
+  const path = MODEL_PATH[zh ? 'zh' : 'en']
+  const timing = !fillCount
+    ? zh ? '不会自动补写旧会话。手动生成或会话有新消息并闲置后会调用该模型。'
+      : 'No automatic backfill. Manual summaries and idle chats with new turns can still use this model.'
+    : !left
+      ? zh ? '今日已达上限。额度恢复后会自动调用该模型补写摘要。'
+        : 'At today’s limit. Automatic summaries can start when the allowance resets.'
+      : zh ? `保存后可能立即补写摘要，每个项目最多处理最近 ${fillCount} 个闲置会话。`
+        : `Saving may immediately summarize up to ${fillCount} recent idle chats per project.`
+  const text = zh
+    ? `摘要使用「${path}」中的模型。即使没手动设置，Kettu 也可能自动选择模型。请先确认模型可用并核对价格，避免高额费用。可通过「指定模型」选择价格合适的小模型。\n${timing}今日剩余 ${left} 次。不确定时，先关闭「生成摘要」，仅用标题匹配。`
+    : `Summaries use the model set in ${path}. Kettu may select one automatically. Check availability and pricing to avoid unexpected charges. Choose “A specific model” to select a low-cost model.\n${timing} ${left} requests left today. If unsure, turn off “Write summaries” to use titles only.`
+  const confirm = zh
+    ? `${timing}勾选项目的会话标题和脱敏片段将发送给「${path}」所选的模型，可能产生费用。请确认已核对模型和价格。继续保存？`
+    : `${timing} Titles and redacted excerpts go to the model in ${path}. Check the model and pricing to avoid unexpected charges. Save selected projects?`
+  return { text, confirm }
+}
+
 const BEFORE_YOU_TURN_IT_ON = {
   zh:
     '本插件只做近期同项目对话的轻量衔接，不读写 Kettu 原生记忆。仅对勾选项目记录线索；保存后会补入近期标题，若开启摘要还会自动处理近期已闲置会话（默认每项目补写最近 5 条）。\n' +
-    '【历史会话会发给两类模型】① 生成摘要（默认开启）会把历史会话标题和脱敏片段发给 Kettu 配置的轻量模型（小模型）；② 新会话首句命中时，旧标题、ID 和可用摘要会发给新会话的模型，智能体按需回看时原会话历史也会进入新会话上下文。原会话、轻量模型与新会话可能分属不同服务商，已发出内容无法撤回。\n' +
+    '【历史会话会发给两类模型】① 生成摘要（默认开启）会把历史会话标题和脱敏片段发给 Kettu 配置的轻量模型；② 新会话首句命中时，旧标题、ID 和可用摘要会发给新会话的模型，智能体按需回看时原会话历史也会进入新会话上下文。原会话、轻量模型与新会话可能分属不同服务商，已发出内容无法撤回。\n' +
     '不想调用小模型可先关闭「生成摘要」改用纯标题；首句用 [回忆] 扩大范围，用 [临时] 跳过本次会话（Kettu 仍保留对话）。插件会保留排除 ID 以防重新导入。\n' +
     '常见密钥、鉴权头、Cookie、邮箱、手机号和身份证号会尝试隐去，但不保证全部认出；涉密项目请不要勾选。笔记以明文存在本机，没有加密；插件未申请联网权限。',
   en:
     'ThreadTail handles lightweight continuity for recent chats in selected projects and never reads or changes Kettu’s Memory. Saving imports recent titles and, when summaries are on, processes idle chats (up to 5 per project by default).\n' +
-    'Past chats go to two models: (1) With summaries on (default), titles and redacted history excerpts are sent to your configured light (small) model; (2) On a first-message match, older titles, IDs, and summaries go to the new chat’s model—and if the agent checks details, original past turns also enter the new chat’s model context. Providers may differ, and sent data cannot be recalled.\n' +
+    'Past chats go to two models: (1) With summaries on (default), titles and redacted history excerpts are sent to your configured light model; (2) On a first-message match, older titles, IDs, and summaries go to the new chat’s model—and if the agent checks details, original past turns also enter the new chat’s model context. Providers may differ, and sent data cannot be recalled.\n' +
     'Disable summaries for titles only. Use [recall] to widen search or [no-memory] to exclude a chat (Kettu still keeps it). Exclusion IDs stay to prevent re-import.\n' +
     'Redaction is incomplete—avoid confidential projects. Local notes are unencrypted. No network permission.',
 }
@@ -1620,15 +1646,17 @@ kettu.on('view.data', async ({ view, params, tables, locale }) => {
   /** @type {import('../../vendor/plugin-api/index.d.ts').PageBlock[]} */
   const blocks = []
   // In full until a project is ticked; after that it waits behind its heading.
+  const selected = Object.keys(state.projects)
   const terms = BEFORE_YOU_TURN_IT_ON[zh ? 'zh' : 'en']
   const title = zh ? '开启前请了解' : 'Before you turn it on'
   blocks.push(
-    Object.keys(state.projects).length === 0
+    selected.length === 0
       ? { type: 'notice', tone: 'info', title, text: terms }
       : { type: 'disclosure', id: 'terms', title: zh ? '隐私说明' : 'Privacy', blocks: [{ type: 'text', text: terms }] },
   )
   if (state.trouble) {
-    blocks.push({ type: 'notice', tone: 'warning', title: zh ? '上次生成摘要失败，已保留原有内容' : 'Summary failed. Existing notes were kept.', text: state.trouble })
+    const help = zh ? `若模型不可用，请检查「${MODEL_PATH.zh}」。` : `If the model is unavailable, check ${MODEL_PATH.en}.`
+    blocks.push({ type: 'notice', tone: 'warning', title: zh ? '上次生成摘要失败，已保留原有内容' : 'Summary failed. Existing notes were kept.', text: `${state.trouble}\n${help}` })
   }
   blocks.push({
     type: 'text',
@@ -1638,7 +1666,14 @@ kettu.on('view.data', async ({ view, params, tables, locale }) => {
   const [enabled, limit, fillCount] = await Promise.all([on('summarize', true), number('dailyLimit', 30), number('fill', FILL)])
   const spent = state.spent.day === today() ? state.spent.count : 0
   const left = Math.max(0, Math.floor(limit - spent))
-  if (found.size) {
+  const reminder = enabled && !selected.length ? firstUse(zh, fillCount, left) : null
+  if (reminder) {
+    blocks.push({
+      type: 'notice', id: 'summary-model', tone: 'warning',
+      title: zh ? '添加项目目录前，请先检查摘要模型' : 'Check the summary model before adding a project',
+      text: reminder.text,
+    })
+  } else if (found.size) {
     const auto = fillCount
       ? zh ? `保存后会为每个勾选项目最近 ${fillCount} 个已闲置会话自动补写摘要。若想自己决定首次用量，请先把「给多少个旧会话补写摘要」设为 0。`
         : `Saving can backfill the latest ${fillCount} idle sessions per project. Set “Summaries for earlier sessions” to 0 first to manage initial usage manually.`
@@ -1657,9 +1692,12 @@ kettu.on('view.data', async ({ view, params, tables, locale }) => {
           id: 'projects',
           title: zh ? '在哪些项目里开启' : 'Turn it on in',
           fields: [
-            { type: 'choices', key: 'on', label: zh ? '项目' : 'Projects', options: options(found, zh), value: Object.keys(state.projects) },
+            { type: 'choices', key: 'on', label: zh ? '项目' : 'Projects', options: options(found, zh), value: selected },
           ],
-          submit: { id: 'choose', label: zh ? '保存' : 'Save' },
+          submit: {
+            id: 'choose', label: zh ? '保存' : 'Save',
+            ...(reminder ? { destructive: true, confirm: reminder.confirm } : {}),
+          },
         },
   )
   // Keep a few open pages, without evicting a button partway through this render.
@@ -1703,7 +1741,7 @@ kettu.on('view.data', async ({ view, params, tables, locale }) => {
     blocks.push({ type: 'heading', text: zh ? `已记下 ${notes.length} 个会话` : `${notes.length} sessions kept` })
     Object.entries(state.projects).forEach(([key, name], place) => {
       const mine = notes.filter((note) => note.project === key)
-      if (mine.length > 0) blocks.push(shelf(`kept-${place}`, name || (zh ? '不属于任何项目' : 'Without a project'), mine, tables, zh, budget, Object.keys(state.projects).length > 1))
+      if (mine.length > 0) blocks.push(shelf(`kept-${place}`, name || (zh ? '不属于任何项目' : 'Without a project'), mine, tables, zh, budget, selected.length > 1))
     })
     blocks.push({
       type: 'buttons',

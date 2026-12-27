@@ -321,6 +321,86 @@ test('the page lists the projects and says what turning it on means', async () =
   assert.ok(english.blocks[0].blocks[0].text.length <= 1000)
 })
 
+// The host presents submit.confirm before delivering a destructive form action.
+const setupPage = async (p, locale = 'zh-CN') => {
+  const { blocks } = await p.hook('view.data', { view: 'home', params: {}, locale })
+  const form = blocks.find(b => b.id === 'projects')
+  return { blocks, form, warning: blocks.find(b => b.id === 'summary-model') }
+}
+
+test('first project save warns about model selection and cost without probing the provider or reading turns', async () => {
+  let reads = 0
+  const p = fresh({ settings: { fill: 8, dailyLimit: 12 }, sessionsRead: () => { reads++; throw Error('unexpected read') } })
+  for (const [locale, route, cost, optOut] of [
+    ['zh-CN', /设置 › 智能体 › 轻量任务的模型/, /费用/, /关闭「生成摘要」/],
+    ['en', /Settings › Agents › Model for lightweight tasks/, /charges/, /turn off “Write summaries”/i],
+  ]) {
+    const { blocks, form, warning } = await setupPage(p, locale)
+    assert.equal(warning?.tone, 'warning')
+    assert.equal(blocks.indexOf(warning) + 1, blocks.indexOf(form))
+    assert.match(warning.text, route)
+    assert.match(warning.text, cost)
+    assert.match(warning.text, optOut)
+    assert.match(warning.text, /自动选|automatically/i)
+    assert.match(warning.text, /价格|pricing/)
+    assert.match(warning.text, /8/)
+    assert.match(warning.text, /12/)
+    assert.ok(warning.text.length <= 1000)
+    assert.equal(form.submit.id, 'choose')
+    assert.equal(form.submit.destructive, true)
+    assert.match(form.submit.confirm, route)
+    assert.match(form.submit.confirm, cost)
+    assert.match(form.submit.confirm, /8/)
+    assert.ok(form.submit.confirm.length <= 300)
+  }
+  await p.advance(20 * MINUTE)
+  assert.equal(reads, 0)
+  assert.equal(p.questions.length, 0)
+  assert.deepEqual(p.storage.get('state')?.projects ?? {}, {})
+})
+
+test('first-use model reminder follows the saved project selection and stays out of routine edits', async () => {
+  const p = fresh()
+  assert.ok((await setupPage(p)).warning)
+  await choose(p, ['shop'])
+  const selected = await setupPage(p)
+  assert.equal(selected.warning, undefined)
+  assert.equal(selected.form.submit.confirm, undefined)
+  assert.equal(selected.form.submit.destructive, undefined)
+  await choose(p, [])
+  assert.ok((await setupPage(p)).warning)
+})
+
+test('titles-only setup never prompts to pay, and switching summaries back on restores the reminder', async () => {
+  const p = fresh({ settings: { summarize: false } })
+  const { blocks, form, warning } = await setupPage(p)
+  assert.equal(warning, undefined)
+  assert.equal(form.submit.confirm, undefined)
+  assert.ok(blocks.some(b => /已关闭「生成摘要」/.test(b.text)))
+  p.setSetting('summarize', true)
+  assert.ok((await setupPage(p)).warning)
+  p.setSetting('summarize', false)
+  await choose(p, ['shop'])
+  await p.advance(60 * MINUTE)
+  assert.equal(p.questions.length, 0)
+})
+
+test('the first-use prompt distinguishes no backfill and no daily allowance from immediate requests', async () => {
+  for (const [opts, explanation] of [
+    [{ settings: { fill: 0 } }, /不自动补写|不会自动补写/],
+    [{ storage: state([], { projects: {}, spent: { day: '2026-12-26', count: 30 } }) }, /今日.*上限/],
+  ]) {
+    const p = fresh({ ...earlier(3), ...opts })
+    const { warning, form } = await setupPage(p)
+    assert.match(warning.text, explanation)
+    assert.match(form.submit.confirm, explanation)
+    assert.doesNotMatch(form.submit.confirm, /可能立即/)
+    await choose(p, ['shop'])
+    await settle(p)
+    assert.equal(p.questions.length, 0)
+  }
+})
+
 // What must not get out ------------------------------------------------------------------------------
 
 test('keys and personal numbers never reach the model, the notes or a new session', async () => {
@@ -367,6 +447,7 @@ test('a failing model is told on the page and does not stop the titles', async (
   await plugin.advance(10 * MINUTE)
   const { blocks } = await plugin.hook('view.data', { view: 'home', params: {}, locale: 'zh-CN' })
   assert.match(blocks[1].text, /No light model/)
+  assert.match(blocks[1].text, /设置 › 智能体 › 轻量任务的模型/)
   assert.match((await first(plugin, '继续')).attach[0].text, /登录/)
 })
 

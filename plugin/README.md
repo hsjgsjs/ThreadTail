@@ -43,6 +43,8 @@ Most of the time, just chat as usual. Optional cues work on the first message wh
 
 Requires **Kettu 0.1.109** or later. No project is selected on first install, so nothing is read, sent, or attached until you opt in.
 
+**Before adding a project folder, check Kettu Settings › Agents › Model for lightweight tasks.** Kettu may select a model automatically. Verify availability, account and pricing. To manage costs, choose **A specific model** and select a low-cost model. If unsure, turn off **Write summaries** before saving.
+
 1. Open the **ThreadTail** plugin page, review the privacy & model data flow, select the projects you want, and save.
 2. **Automatic light-model summaries (on by default):** Saving your selection sends titles and redacted excerpts of recent idle chats in selected projects to Kettu’s configured light model (up to 5 per project and 30 requests/day by default), which may use an external provider and incur charges.
 3. **Prefer titles only (never send past chats to the light model)?** Turn off **Write summaries** in plugin settings before selecting projects. Only matched titles and IDs will be sent to the new chat’s model (though the agent may still read the original chat through Kettu if needed).
