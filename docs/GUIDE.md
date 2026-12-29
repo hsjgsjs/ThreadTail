@@ -38,7 +38,7 @@ Requires **Kettu 0.1.109** or later. No project is selected on first install.
 
 ### Which Package to Install
 
-[GitHub Releases](https://github.com/hsjgsjs/ThreadTail/releases) will offer two packages with the 2.0.0 release. They share one internal name, so install only one:
+[GitHub Releases](https://github.com/hsjgsjs/ThreadTail/releases) offers two packages for the 2.0.0 release. They share one internal name, so install only one:
 
 - **`threadtail-2.0.0-native.zip` (native build):** Asks for `native` in addition to the five basic permissions, to run the optional on-device model. This is also the build meant for the Marketplace.
 - **`threadtail-1.9.6.zip` (classic build):** No `native` permission and no on-device model. Recall, summaries, and redaction fixes are the same.

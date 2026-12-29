@@ -33,9 +33,9 @@
 
 ### 选择安装包
 
-[GitHub Releases](https://github.com/hsjgsjs/ThreadTail/releases) 会同时提供两个包，内部名称相同，请只装一个：
+[GitHub Releases](https://github.com/hsjgsjs/ThreadTail/releases) 同时提供两个包，内部名称相同，请只装一个：
 
-- **`threadtail-2.0.0-native.zip`（原生增强版）**：在 5 项基础权限外申请 `native`，用于运行可选的本机语义模型。商店将提交这一版。
+- **`threadtail-2.0.0-native.zip`（原生增强版）**：在 5 项基础权限外申请 `native`，用于运行可选的本机语义模型。商店默认发布这一版。
 - **`threadtail-1.9.6.zip`（经典版）**：不申请 `native`，不含本机模型，召回、摘要和脱敏修复与原生增强版一致。
 
 从旧版更新到 2.0.0 时，Kettu 会因新增权限等待你确认。拒绝后插件停在原版本，不会自动得到这些修复。不想授予 `native` 时，请停用旧版并手动安装经典版。
