@@ -1,0 +1,222 @@
+name: Build On-Device Engine (5 Platforms)
+
+on:
+  push:
+    tags: ['v2.*']
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Release tag used in manifest download URLs (e.g. v2.0.0)'
+        required: true
+        default: 'v2.0.0'
+      publish_release:
+        description: 'Create/update GitHub Release with attested platform archives'
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build ${{ matrix.platform }}-${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux
+            arch: x64
+            archive: threadtail-rank-linux-x64.tar.gz
+            run: threadtail-rank
+          - runner: ubuntu-24.04-arm
+            platform: linux
+            arch: arm64
+            archive: threadtail-rank-linux-arm64.tar.gz
+            run: threadtail-rank
+          - runner: macos-14
+            platform: darwin
+            arch: arm64
+            archive: threadtail-rank-darwin-arm64.tar.gz
+            run: ThreadTailRank.app
+          - runner: macos-15-intel
+            platform: darwin
+            arch: x64
+            archive: threadtail-rank-darwin-x64.tar.gz
+            run: ThreadTailRank.app
+          - runner: windows-2022
+            platform: win32
+            arch: x64
+            archive: threadtail-rank-win32-x64.zip
+            run: threadtail-rank.exe
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Configure MSVC toolchain on Windows
+        if: matrix.platform == 'win32'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install pinned Python build dependencies
+        run: python -m pip install --no-cache-dir onnxruntime==1.24.3 tokenizers==0.21.4
+
+      - name: Fetch and verify pinned upstream inputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK="$RUNNER_TEMP/engine-inputs"
+          mkdir -p "$WORK"
+          hf="https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/main"
+          raw="https://raw.githubusercontent.com"
+          curl --http1.1 -fsSL --retry 4 --retry-delay 2 "$hf/onnx/model_quantized.onnx" -o "$WORK/model_quantized.onnx"
+          curl --http1.1 -fsSL --retry 4 --retry-delay 2 "$hf/tokenizer.json" -o "$WORK/tokenizer.json"
+          for f in c_api ep_c_api float16 cxx_api cxx_inline; do
+            name="onnxruntime_${f}.h"
+            curl --http1.1 -fsSL --retry 4 --retry-delay 2 "$raw/microsoft/onnxruntime/v1.24.3/include/onnxruntime/core/session/$name" -o "$WORK/$name"
+          done
+          curl --http1.1 -fsSL --retry 4 --retry-delay 2 "$raw/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp" -o "$WORK/json.hpp"
+          curl --http1.1 -fsSL --retry 4 --retry-delay 2 "$raw/nlohmann/json/v3.12.0/LICENSE.MIT" -o "$WORK/LICENSE.json"
+          curl --http1.1 -fsSL --retry 4 --retry-delay 2 "$raw/FlagOpen/FlagEmbedding/master/LICENSE" -o "$WORK/LICENSE.bge"
+          if [ "${{ matrix.platform }}" = "win32" ]; then
+            curl --http1.1 -fsSL --retry 4 --retry-delay 2 \
+              "https://github.com/microsoft/onnxruntime/releases/download/v1.24.3/onnxruntime-win-x64-1.24.3.zip" \
+              -o "$WORK/ort-win-x64.zip"
+            WORK_DIR="$WORK" python -c '
+          import os, pathlib, zipfile
+          work = pathlib.Path(os.environ["WORK_DIR"])
+          with zipfile.ZipFile(work / "ort-win-x64.zip") as z:
+              for name in z.namelist():
+                  if name.endswith("/lib/onnxruntime.dll"):
+                      (work / "onnxruntime.dll").write_bytes(z.read(name))
+                  elif name.endswith("/lib/onnxruntime.lib"):
+                      (work / "onnxruntime.lib").write_bytes(z.read(name))
+          '
+            rm -f "$WORK/ort-win-x64.zip"
+          fi
+
+      - name: Compile, verify 96/96 tokens + worker cache, and pack archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python dev/build-engine.py "$RUNNER_TEMP/engine-inputs" "out/${{ matrix.archive }}" | tee "$RUNNER_TEMP/build.log"
+          META=$(tail -n 1 "$RUNNER_TEMP/build.log")
+          TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}"
+          META="$META" TAG="$TAG" REPO="${{ github.repository }}" PLAT="${{ matrix.platform }}" ARCH="${{ matrix.arch }}" RUN_TARGET="${{ matrix.run }}" python -c '
+          import json, os
+          meta = json.loads(os.environ["META"])
+          repo, tag = os.environ["REPO"], os.environ["TAG"]
+          plat, arch = os.environ["PLAT"], os.environ["ARCH"]
+          entry = {
+              "platform": plat,
+              "arch": arch,
+              "url": "https://github.com/" + repo + "/releases/download/" + tag + "/" + meta["file"],
+              "sha256": meta["sha256"],
+              "size": meta["size"],
+              "run": os.environ["RUN_TARGET"],
+          }
+          with open(f"out/meta-{plat}-{arch}.json", "w", encoding="utf-8") as f:
+              f.write(json.dumps(entry, indent=2) + "\n")
+          '
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/${{ matrix.archive }}
+
+      - name: Upload platform archive & manifest metadata
+        uses: actions/upload-artifact@v4
+        with:
+          name: engine-${{ matrix.platform }}-${{ matrix.arch }}
+          path: out/*
+          retention-days: 14
+
+  assemble:
+    name: Assemble release manifest & validate package
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: engine-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Build programs.json and validate multi-platform native package
+        run: |
+          set -euo pipefail
+          TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}"
+          VER="${TAG#v}"
+          python3 - <<'PY'
+          import glob, json
+          order = {'darwin': 0, 'win32': 1, 'linux': 2}
+          entries = [json.loads(open(p, encoding='utf-8').read()) for p in sorted(glob.glob('release-assets/meta-*.json'))]
+          entries.sort(key=lambda e: (order[e['platform']], e['arch']))
+          assert len(entries) == 5, f'Expected 5 platform entries, got {len(entries)}'
+          open('release-assets/programs.json', 'w', encoding='utf-8').write(json.dumps(entries, indent=2) + '\n')
+          print(json.dumps(entries, indent=2))
+          PY
+          node dev/package-engine.mjs --release release-assets/programs.json dist/threadtail-v2-release --force --version "$VER"
+          node dev/eval.mjs dist/threadtail-v2-release --check
+          (cd dist/threadtail-v2-release && zip -rq "../../release-assets/threadtail-${VER}-native.zip" .)
+          (cd release-assets && sha256sum threadtail-rank-* "threadtail-${VER}-native.zip" > SHA256SUMS.txt)
+
+      - name: Upload assembled release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: threadtail-release-bundle
+          path: |
+            release-assets/threadtail-rank-*
+            release-assets/threadtail-*-native.zip
+            release-assets/programs.json
+            release-assets/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release (on v2.* tag or explicit dispatch)
+        if: github.ref_type == 'tag' || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}"
+          VER="${TAG#v}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "ThreadTail $VER" --notes "On-device semantic engine archives for Linux, macOS, and Windows." --draft
+          gh release upload "$TAG" --clobber \
+            release-assets/threadtail-rank-* \
+            "release-assets/threadtail-${VER}-native.zip" \
+            release-assets/programs.json \
+            release-assets/SHA256SUMS.txt

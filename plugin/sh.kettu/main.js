@@ -75,6 +75,7 @@ const RARE = 0.1
  * @property {Record<string, string>} projects The projects the user ticked: their names by key.
  * @property {string[]} filled The ticked projects whose earlier sessions were taken in.
  * @property {string} trouble Why the last summary failed; empty when it did not.
+ * @property {'on' | 'off'} [localMode] User's choice on the home page for the optional local semantic engine.
  */
 
 /** Stands for the sessions that belong to no project. */
@@ -86,6 +87,13 @@ let previous = new WeakMap()
 /** Redacted topical terms from recent user messages, kept in memory only until summarized.
  * @type {Map<string, { project: string, first: string[], later: string[], at: number }>} */
 const localCues = new Map()
+/** Optional native semantic hooks supplied only when native/ranking.js is bundled.
+ * @type {null | ((query: string, notes: Note[], chosen: Note[], weak: boolean, max: number, started: number, live: () => boolean, state: State) => Promise<{ chosen: Note[], weak: boolean } | null>)} */
+let refineLocal = null
+/** @type {null | ((state: State, zh: boolean) => Promise<import('../../vendor/plugin-api/index.d.ts').PageBlock[]>)} */
+let localModeBlocks = null
+/** @type {null | ((action: string, state: State, zh: boolean) => Promise<import('../../vendor/plugin-api/index.d.ts').ViewActionResult | null>)} */
+let handleLocalModeAction = null
 /** Hints first attached only as an unrequested weak title guess; one explicit back-reference can confirm them.
  * @type {Set<string>} */
 const weakHints = new Set()
@@ -1644,6 +1652,17 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
       }
     }
   }
+  if (refineLocal && useSemantic && !browse && !intent && !status && !wide && !strict && !follow && zh) {
+    const live = () => revision === preferenceRevision && currentReceiver(state, sessionId, project)
+    const refined = await refineLocal(query, notes, chosen, weak, max, started, live, state)
+    if (refined && live()) {
+      chosen = refined.chosen.filter((n) => {
+        const s = sources.get(n.id)
+        return !!s && current(state, s)
+      })
+      weak = !!refined.weak
+    }
+  }
   const named = distinct(chosen).slice(0, follow ? 1 : max)
   if (!named.length) return
   const earlier = wide && titles
@@ -2310,6 +2329,7 @@ kettu.on('view.data', async ({ view, params, tables, locale }) => {
       ? { type: 'notice', tone: 'info', title, text: terms }
       : { type: 'disclosure', id: 'terms', title: zh ? '隐私说明' : 'Privacy', blocks: [{ type: 'text', text: terms }] },
   )
+  if (localModeBlocks) blocks.push(...(await localModeBlocks(state, zh)))
   if (!listed) blocks.push({ type: 'notice', tone: 'warning', title: zh ? '暂时无法核对会话' : 'Sessions unavailable',
     text: zh ? '已保留上次记录，稍后会自动重试。' : 'Saved notes are kept until Kettu can check them again.' })
   if (state.trouble) {
@@ -2447,6 +2467,10 @@ kettu.on('view.data', async ({ view, params, tables, locale }) => {
 kettu.on('view.action', async ({ action, row, values, locale }) => {
   const zh = locale.startsWith('zh')
   const state = await load()
+  if (handleLocalModeAction) {
+    const modeReply = await handleLocalModeAction(action, state, zh)
+    if (modeReply) return modeReply
+  }
   if (action === 'open' && row) {
     await kettu.call('ui.focusSession', row)
     return {}

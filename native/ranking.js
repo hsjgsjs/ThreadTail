@@ -1,0 +1,406 @@
+// Appended to QuickJS main.js only when packaged with native.programs (ThreadTail v2 local/release builds).
+// Implements single-model (23MB bge-small-zh) cached-vector recall, reranking & noise filtering,
+// plus first-time home-page mode onboarding and one-click switching between enhanced (~51 MiB) and classic (0 RAM).
+;(() => {
+  const WARM_WAIT_MS = 120
+  const COLD_MAX_WAIT_MS = 380
+  const HOOK_CEILING_MS = 440
+  const IDLE_MS = 5 * MINUTE
+  const MAX_DOCS = 100
+  const MAX_DOC_CHARS = 500
+  const MAX_WARMED_TRACK = 256
+
+  let requested = false
+  let ready = false
+  let stopping = false
+  let retryAfter = 0
+  let serial = 0
+  let idle = 0
+  /** @type {Set<string>} */
+  const warmedDocs = new Set()
+  /** @type {{ id: number, done: (scores: number[] | null) => void } | null} */
+  let pending = null
+
+  async function localSettingMode() {
+    try {
+      const v = await kettu.call('settings.get', 'localModel')
+      if (v === true || v === 'on') return 'on'
+      if (v === false || v === 'off') return 'off'
+      return 'ask'
+    } catch {
+      return 'ask'
+    }
+  }
+
+  /** @param {State} [existingState] */
+  async function isLocalEnabled(existingState) {
+    const mode = await localSettingMode()
+    if (mode === 'on') return true
+    if (mode === 'off') return false
+    const st = existingState ?? (await load())
+    return st.localMode === 'on'
+  }
+
+  function reset() {
+    clearTimeout(idle)
+    ready = requested = false
+    warmedDocs.clear()
+    pending?.done(null)
+  }
+
+  async function stop() {
+    const running = requested
+    reset()
+    if (!running || stopping) return
+    stopping = true
+    try {
+      await kettu.call('native.stop')
+    } catch {
+      console.warn('Could not stop the local ranking process')
+    } finally {
+      stopping = false
+    }
+  }
+
+  function keepAlive() {
+    clearTimeout(idle)
+    idle = setTimeout(() => {
+      void stop()
+    }, IDLE_MS)
+  }
+
+  async function start() {
+    if (requested || stopping || Date.now() < retryAfter) return
+    requested = true
+    keepAlive()
+    try {
+      await kettu.call('native.start')
+    } catch {
+      reset()
+      retryAfter = Date.now() + MINUTE
+    }
+  }
+
+  kettu.on('native.message', ({ message }) => {
+    if (!requested || !message || typeof message !== 'object') return
+    if ('ready' in message && message.ready === true) {
+      ready = true
+      return
+    }
+    if (pending && 'id' in message && message.id === pending.id) {
+      const ok = Array.isArray(message.scores) && message.scores.every((x) => typeof x === 'number' && Number.isFinite(x))
+      pending.done(ok ? message.scores : null)
+    }
+  })
+
+  kettu.on('native.exited', () => {
+    if (requested) retryAfter = Date.now() + MINUTE
+    reset()
+  })
+
+  /** @param {import('../vendor/plugin-api/index.d.ts').SessionInfo} [session] */
+  async function warmIfEnabled(session) {
+    if (requested || stopping || Date.now() < retryAfter) return
+    const revision = preferenceRevision
+    const st = await load()
+    if (!(await isLocalEnabled(st))) return
+    if (session && !currentReceiver(st, session.id, keyOf(session))) return
+    if (!session && !Object.keys(st.projects).length) return
+    const [attach, adaptive, semantic, strict] = await Promise.all([
+      on('attach', true),
+      on('adaptive', true),
+      on('semantic', true),
+      on('onlyRelated', false),
+    ])
+    if (revision === preferenceRevision && attach && adaptive && semantic && !strict) void start()
+  }
+
+  kettu.on('settings.changed', async ({ key, value }) => {
+    if (!['attach', 'adaptive', 'semantic', 'onlyRelated', 'localModel'].includes(key)) return
+    if (key === 'localModel') {
+      const enabled = await isLocalEnabled()
+      await kettu.call('views.refresh', { view: 'home' }).catch(() => {})
+      if (!enabled) {
+        await stop()
+        return
+      }
+      retryAfter = 0
+      await warmIfEnabled()
+      return
+    }
+    if (key === 'onlyRelated' ? value === true : value === false) {
+      await stop()
+      return
+    }
+    retryAfter = 0
+    await warmIfEnabled()
+  })
+
+  // Prewarm worker on new user sessions in opted-in projects without sending query or note data.
+  kettu.on('session.created', async ({ session }) => {
+    if (requested || session.origin !== 'user' || TEMPORARY.test(session.title ?? '')) return
+    await warmIfEnabled(session)
+  })
+
+  // First-time onboarding card + ongoing compact mode switcher on the plugin home view.
+  localModeBlocks = async (state, zh) => {
+    const [settingMode, semanticOn, strictOn] = await Promise.all([
+      localSettingMode(),
+      on('semantic', true),
+      on('onlyRelated', false),
+    ])
+    if (!semanticOn || strictOn) return []
+
+    if (settingMode === 'ask' && state.localMode !== 'on' && state.localMode !== 'off') {
+      return [
+        {
+          type: 'notice',
+          id: 'local-mode-guide',
+          tone: 'info',
+          title: zh ? '首次使用：选择你的本地召回模式' : 'First-time setup: Choose your recall mode',
+          text: zh
+            ? '拾话狐内置了可选的 23MB 本地中文语义模型，换说法召回率提升 2～3 倍并大幅减少误打扰；开启时约占 51 MiB 内存（空闲 5 分钟自动释放，不联网、不落盘索引）。\n如果你更在意零额外内存，选「原版极简模式」即可，行为等同原版且永不启动本地进程。未选择前默认关闭（0 内存），之后随时可切换。'
+            : 'ThreadTail includes an optional 23 MB on-device Chinese semantic model that boosts paraphrase recall 2–3x and cuts noisy hints (~51 MiB RAM while active, freed after 5 min idle; no network or disk index).\nIf you prefer zero extra memory, choose Classic lightweight mode (never starts the worker). Stays off (0 RAM) until chosen, and you can switch anytime.',
+          actions: [
+            {
+              id: 'localModeOn',
+              label: zh ? '开启本地语义增强（推荐 · 约 51 MiB）' : 'Enable local semantic model (~51 MiB)',
+              primary: true,
+            },
+            {
+              id: 'localModeOff',
+              label: zh ? '先用原版极简模式（0 额外内存）' : 'Use classic mode (0 extra RAM)',
+            },
+          ],
+        },
+      ]
+    }
+
+    const enabled = settingMode === 'on' || (settingMode === 'ask' && state.localMode === 'on')
+    const locked = settingMode !== 'ask'
+    const statusText = enabled
+      ? zh
+        ? '已开启本地语义增强（约 51 MiB 内存，空闲 5 分钟自动释放）'
+        : 'Local semantic enhancement on (~51 MiB RAM, freed after 5 min idle)'
+      : zh
+        ? '原版极简模式（0 额外内存，不启动本地模型进程）'
+        : 'Classic lightweight mode (0 extra RAM, worker never starts)'
+
+    /** @type {import('../vendor/plugin-api/index.d.ts').PageBlock[]} */
+    const inner = [
+      {
+        type: 'text',
+        text: locked
+          ? zh
+            ? `当前已在插件设置「本地召回模式」中固定为：${statusText}。如需改为首页切换，请在插件设置中切回「跟随插件首页选择」。`
+            : `Currently locked in plugin settings (“Local recall mode”): ${statusText}. Set it back to “Choose on home page” in settings to toggle here.`
+          : zh
+            ? `当前状态：${statusText}。切换立即生效，关闭后会立刻退出本地进程并释放全部内存。`
+            : `Current mode: ${statusText}. Switching takes effect immediately; turning off stops the worker and releases all memory.`,
+      },
+    ]
+    if (!locked) {
+      inner.push({
+        type: 'buttons',
+        actions: [
+          enabled
+            ? { id: 'localModeOff', label: zh ? '切换为原版极简模式（0 额外内存）' : 'Switch to classic mode (0 extra RAM)' }
+            : { id: 'localModeOn', label: zh ? '开启本地语义增强（约 51 MiB）' : 'Enable local semantic model (~51 MiB)', primary: true },
+        ],
+      })
+    }
+    return [
+      {
+        type: 'disclosure',
+        id: 'local-mode-panel',
+        title: zh ? '本地召回模式' : 'Local recall mode',
+        note: enabled ? (zh ? '增强模式 · ~51 MiB' : 'Enhanced · ~51 MiB') : (zh ? '原版极简 · 0 内存' : 'Classic · 0 RAM'),
+        blocks: inner,
+      },
+    ]
+  }
+
+  handleLocalModeAction = async (action, state, zh) => {
+    if (action !== 'localModeOn' && action !== 'localModeOff') return null
+    const next = action === 'localModeOn' ? 'on' : 'off'
+    state.localMode = next
+    await save()
+    if (next === 'on') {
+      retryAfter = 0
+      await warmIfEnabled()
+      return {
+        notice: zh
+          ? '已开启本地语义增强（约 51 MiB 内存，空闲 5 分钟自动释放）。'
+          : 'Local semantic enhancement enabled (~51 MiB RAM, freed after 5 min idle).',
+      }
+    }
+    await stop()
+    return {
+      notice: zh
+        ? '已切换为原版极简模式（0 额外内存，已停止本地模型进程）。'
+        : 'Switched to classic lightweight mode (0 extra RAM; worker stopped).',
+    }
+  }
+
+  /** @param {number[]} arr */
+  function median(arr) {
+    if (!arr.length) return 0
+    const s = [...arr].sort((a, b) => a - b)
+    const m = s.length >> 1
+    return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2
+  }
+
+  /** @param {string} qText @param {string[]} docTexts @param {number} started */
+  function scoreBatch(qText, docTexts, started) {
+    let uncached = 0
+    for (const d of docTexts) if (!warmedDocs.has(d)) uncached++
+    const budgetLeft = Math.max(40, HOOK_CEILING_MS - (Date.now() - started))
+    const waitMs = Math.min(budgetLeft, uncached > 0 ? Math.min(COLD_MAX_WAIT_MS, WARM_WAIT_MS + uncached * 12) : WARM_WAIT_MS)
+    const id = ++serial
+    keepAlive()
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        if (pending?.id !== id) return
+        pending.done(null)
+        retryAfter = Date.now() + MINUTE
+        void stop()
+      }, waitMs)
+      pending = {
+        id,
+        done(scores) {
+          clearTimeout(timer)
+          pending = null
+          if (scores && scores.length === docTexts.length) {
+            for (const d of docTexts) {
+              warmedDocs.delete(d)
+              warmedDocs.add(d)
+            }
+            while (warmedDocs.size > MAX_WARMED_TRACK) {
+              const oldest = warmedDocs.keys().next().value
+              if (oldest === undefined) break
+              warmedDocs.delete(oldest)
+            }
+            resolve(scores)
+          } else {
+            resolve(null)
+          }
+        },
+      }
+      kettu.call('native.send', { id, q: qText, docs: docTexts }).catch(() => {
+        if (pending?.id !== id) return
+        pending.done(null)
+        retryAfter = Date.now() + MINUTE
+        void stop()
+      })
+    })
+  }
+
+  // Single-model cached-vector refinement: returns { chosen, weak } or null to keep JS fallback.
+  refineLocal = async (query, notes, chosen, weak, max, started, live, state) => {
+    if (pending || stopping || Date.now() - started > 300 || !notes.length) return null
+    if (!(await isLocalEnabled(state).catch(() => false)) || !live() || pending || stopping) return null
+    if (!ready) {
+      void start()
+      return null
+    }
+
+    const rawClean = hide(proseOf(query)).trim()
+    const focused = query.length > 100 ? hide(proseOf(focus(query))).trim() : rawClean
+    const qText = cut(focused, QUERY_CHARS).trim()
+    const qHan = (qText.match(/[\u3400-\u9fff]/g) ?? []).length
+    if (!qText || qHan < 3 || /[a-z0-9_]{60}/i.test(qText)) return null
+
+    const pool = []
+    const docTexts = []
+    for (const n of notes) {
+      if (pool.length >= MAX_DOCS) break
+      const text = cut(hide([n.title, n.summary, n.words].filter(Boolean).join(' ')).trim(), MAX_DOC_CHARS).trim()
+      if (!text) continue
+      pool.push(n)
+      docTexts.push(text)
+    }
+    if (!pool.length) return null
+
+    const scores = await scoreBatch(qText, docTexts, started)
+    if (!scores || !live()) return null
+
+    const byId = new Map(pool.map((n) => [n.id, n]))
+    const biById = new Map(pool.map((n, i) => [n.id, scores[i]]))
+    const rawHan = (rawClean.match(/[\u3400-\u9fff]/g) ?? []).length
+    const isLong = rawClean.length >= 42 && rawHan >= 22
+
+    const ranked = pool
+      .map((n, i) => ({ n, bi: scores[i] }))
+      .sort((a, b) => b.bi - a.bi)
+
+    const top1 = ranked[0]
+    const top2 = ranked[1]
+    const top3 = ranked[2]
+    const top4 = ranked[3]
+    const s1 = top1.bi
+    const s2 = top2?.bi ?? 0
+    const s3 = top3?.bi ?? 0
+    const s4 = top4?.bi ?? 0
+
+    if (pool.length === 1) {
+      if (chosen.length && !weak) return { chosen, weak: false }
+      if (chosen.length) {
+        return s1 >= (isLong ? 0.64 : 0.58) ? { chosen: chosen.slice(0, max), weak: true } : { chosen: [], weak: true }
+      }
+      return s1 >= (isLong ? 0.68 : 0.62) ? { chosen: [top1.n], weak: true } : { chosen: [], weak: true }
+    }
+
+    const med = pool.length >= 3 ? median(scores) : Math.min(s2, 0.42)
+    const gap12 = s1 - s2
+    const gap23 = top2 ? s2 - (top3 ? s3 : med) : 0
+    const lift1 = s1 - med
+    const lift2 = top2 ? s2 - med : -1
+    const flatSmear = pool.length >= 6 && gap12 < 0.01 && s1 - s4 < 0.08
+
+    if (chosen.length && !weak) {
+      const top = distinct(chosen).slice(0, max)
+      const kept =
+        pool.length >= 4
+          ? top.filter((n) => {
+              const bi = biById.get(n.id)
+              if (bi === undefined) return true
+              return !(bi - med < 0.045 && bi < 0.58)
+            })
+          : [...top]
+
+      if (kept.length === 2) {
+        const b0 = biById.get(kept[0].id) ?? 0
+        const b1 = biById.get(kept[1].id) ?? 0
+        const swapMargin = !kept[0].summary && kept[1].summary ? 0.08 : 0.02
+        if (b1 - b0 >= swapMargin) return { chosen: [kept[1], kept[0]], weak: false }
+      }
+      return { chosen: kept, weak: false }
+    }
+
+    const floor = isLong ? 0.61 : 0.525
+    const minLift = isLong ? 0.16 : 0.13
+    const minGap = isLong ? 0.04 : 0.025
+
+    const smallExtra = pool.length === 2 ? 0.04 : 0
+    const clear1 = s1 >= floor + smallExtra && lift1 >= minLift + (pool.length === 2 ? 0.02 : 0) && gap12 >= minGap + (pool.length === 2 ? 0.015 : 0)
+    const clearPair = !isLong && pool.length >= 3 && top2 && s1 >= floor + 0.03 && s2 >= floor + 0.01 && lift2 >= minLift && gap23 >= 0.045
+
+    if (chosen.length) {
+      const jsTop = distinct(chosen).slice(0, max)
+      const jsKept = jsTop.filter((n) => {
+        const bi = biById.get(n.id)
+        if (bi === undefined) return false
+        if (flatSmear) return false
+        return bi >= (isLong ? 0.56 : 0.49) && bi - med >= (isLong ? 0.12 : 0.09) && s1 - bi <= 0.05
+      })
+      const ids = jsKept.map((n) => n.id)
+      if (clear1 && !ids.includes(top1.n.id)) ids.unshift(top1.n.id)
+      ids.sort((a, b) => (biById.get(b) ?? 0) - (biById.get(a) ?? 0))
+      return { chosen: ids.slice(0, max).map((id) => byId.get(id)).filter(Boolean), weak: true }
+    }
+
+    if (clear1) return { chosen: [top1.n], weak: true }
+    if (clearPair) return { chosen: [top1.n, top2.n].slice(0, max), weak: true }
+    return { chosen: [], weak: true }
+  }
+})()
