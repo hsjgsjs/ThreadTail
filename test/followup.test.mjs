@@ -287,7 +287,8 @@ test('explicit follow-up can confirm a weak first-turn guess once without repeat
   assert.deepEqual(ids(weak), ['csv'])
   assert.doesNotMatch(weak, /UTF-8 BOM/)
   await end(p)
-  // An ordinary follow-up still deduplicates; an explicit back-reference upgrades the weak hint once.
+  // Bare quoted continuation still deduplicates; an explicit retrospective back-reference upgrades once.
+  assert.equal(await next(p, '继续「导出 CSV 乱码」'), '')
   assert.deepEqual(ids(await next(p, '说回之前的导出 CSV 乱码，那次具体怎么修的？')), ['csv'])
   assert.equal(await next(p, '说回之前的导出 CSV 乱码'), '')
   assert.equal(await next(p, '导出 CSV 乱码'), '')
@@ -302,4 +303,40 @@ test('explicit follow-up can confirm a weak first-turn guess once without repeat
   // Mid-chat topic switches and generic usage questions on a narrower problem title stay quiet.
   assert.equal(await next(load({ notes }), 'Redis 缓存的过期时间怎么设置？'), '')
   assert.equal(await next(load({ notes }), '换个话题，CSV 导出教程里怎么解释分隔符？'), '')
+})
+
+test('mid-chat strong summary fallback requires title alignment, respects switches and emits title only', async () => {
+  const notes = [
+    note('csv', '导出 CSV 乱码', '订单表用 Excel 打开时中文变问号，已为下载文件加 UTF-8 BOM。'),
+    note('upload', '大文件上传', '视频切成 8 MB 分片，断线后可以从上次进度恢复。'),
+    note('camp', '周末露营清单', '超过五十兆的素材切片传到对象存储，弱网下支持断点续传。'),
+  ]
+  // Title-anchored strong summary evidence recovers a recurring symptom with title + ID only.
+  const csvHint = await next(load({ notes }), '订单表用 Excel 打开中文全是问号，导出的文件又坏了？')
+  assert.deepEqual(ids(csvHint), ['csv'])
+  assert.doesNotMatch(csvHint, /UTF-8 BOM/)
+
+  // Semantically aligned title + strong summary evidence recovers without leaking summaries.
+  const upHint = await next(load({ notes }), '现在传大视频到一半断网就从头开始，分片恢复是不是坏了？')
+  assert.deepEqual(ids(upHint), ['upload'])
+  assert.doesNotMatch(upHint, /8 MB/)
+
+  // Private summaries whose titles do not align with the request still stay silent.
+  assert.equal(await next(load({ notes }), '刚才传六十兆素材到对象存储一遇到弱网就断了，切片断点续传怎么没生效？'), '')
+
+  // Disabling summaries, attachSummary, or enabling strict literal mode disables the summary fallback.
+  for (const settings of [{ summarize: false }, { attachSummary: false }, { onlyRelated: true }]) {
+    assert.equal(await next(load({ notes, settings }), '订单表用 Excel 打开中文全是问号，导出的文件又坏了？'), '', JSON.stringify(settings))
+    assert.equal(await next(load({ notes, settings }), '现在传大视频到一半断网就从头开始，分片恢复是不是坏了？'), '', JSON.stringify(settings))
+  }
+  assert.equal(await next(load({ notes, settings: { semantic: false } }), '现在传大视频到一半断网就从头开始，分片恢复是不是坏了？'), '')
+
+  // Stale (dirty) summaries and ambiguous ties stay quiet.
+  const dirty = [note('csv', '导出 CSV 乱码', '订单表用 Excel 打开时中文变问号，已为下载文件加 UTF-8 BOM。', { dirty: true })]
+  assert.equal(await next(load({ notes: dirty }), '订单表用 Excel 打开中文全是问号，导出的文件又坏了？'), '')
+  const tied = [
+    note('csv1', '导出 CSV 乱码', '订单表用 Excel 打开时中文变问号，已为下载文件加 UTF-8 BOM。'),
+    note('csv2', '导出 CSV 编码', '订单表用 Excel 打开时中文变问号，已为下载文件加 UTF-8 BOM。'),
+  ]
+  assert.equal(await next(load({ notes: tied }), '订单表用 Excel 打开中文全是问号，导出的文件又坏了？'), '')
 })

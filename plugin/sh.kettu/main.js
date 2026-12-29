@@ -604,6 +604,76 @@ function related(text, notes, filterVague, casual, follow = false) {
   }
 }
 
+/**
+ * Mid-chat fallback for strong recurring symptoms when title-only matching misses.
+ * Uses only up-to-date saved summaries (never generated keywords or local cues), requires
+ * genuine title alignment so private summaries cannot leak, and still emits title + ID only.
+ * @param {string} text @param {(Note & { summaryText?: string })[]} notes @param {boolean} semantic @param {number} started
+ */
+function followSummaryMatch(text, notes, semantic, started) {
+  const known = notes.map((note) => {
+    const summaryText = note.summaryText ?? ''
+    const source = [note.title, summaryText].join('\n').normalize('NFKC').toLowerCase()
+    const title = new Set(terms(note.title))
+    const summary = new Set(terms(summaryText))
+    const visible = new Set([...title, ...summary])
+    const owners = aliases(visible)
+    for (const alias of owners.keys()) visible.add(alias)
+    return { note, summaryText, source, title, summary, visible, owners }
+  })
+  /** @type {Map<string, number>} */
+  const spread = new Map()
+  for (const { visible } of known) for (const term of visible) if (term) spread.set(term, (spread.get(term) ?? 0) + 1)
+  const rare = (/** @type {string} */ term) =>
+    !VAGUE.has(term) && (spread.get(term) ?? 0) <= Math.max(1, known.length * RARE)
+  const frequent = (/** @type {string} */ term) => known.length >= 8 && (spread.get(term) ?? 0) > known.length * 0.6
+  const wanted = terms(text).map((term) => {
+    if (!term) return null
+    const key = spread.has(term) ? term : variants(term).find(t => spread.has(t)) ?? term
+    return frequent(key) ? null : key
+  })
+  const query = [...new Set(wanted)].filter((word) => word !== null)
+  if (query.length < 3) return []
+  const qVec = semantic && /[\u3400-\u9fff]/.test(text) ? embedding(text) : null
+  const qChars = qVec ? new Set(Array.from(text).filter(c => c >= '\u3400' && c <= '\u9fff' && !HAN_SKIP.has(c))) : null
+  /** @type {{ note: Note, score: number }[]} */
+  const candidates = []
+  for (const { note, summaryText, source, title, summary, visible, owners } of known) {
+    if (!summaryText) continue
+    const hit = shared(source, wanted, visible, rare, owners)
+    if (hit.count < 3 || !hit.telling) continue
+    const titleHit = shared(source, wanted, title, rare, owners).count >= 1
+    let aligned = titleHit
+    if (!aligned && qVec && qChars && qVec.count >= 3 && qVec.norm > 0 && Date.now() - started <= SEMANTIC_MS) {
+      let sharedTitleChars = 0
+      for (const c of new Set(note.title)) if (qChars.has(c)) sharedTitleChars++
+      if (sharedTitleChars >= 2) {
+        const tVec = embedding(note.title)
+        const sVec = embedding(summaryText)
+        if (tVec.count >= 2 && tVec.norm > 0 && sVec.count >= 2 && sVec.norm > 0 &&
+            cosine(qVec, tVec) >= 0.25 && cosine(tVec, sVec) >= 0.08) aligned = true
+      }
+    }
+    if (!aligned) continue
+    let score = hit.count
+    const counted = new Set()
+    for (const term of query) {
+      if (!visible.has(term)) continue
+      const df = spread.get(term) ?? 0
+      const owner = owners.get(term) ?? term
+      if (counted.has(owner)) continue
+      counted.add(owner)
+      const weight = title.has(owner) ? 3 : summary.has(owner) ? 1.5 : 0
+      if (weight) score += (term === owner ? weight : weight * 0.7) * Math.log((known.length + 1) / (df + 0.5))
+    }
+    candidates.push({ note, score })
+  }
+  candidates.sort((a, b) => b.score - a.score || b.note.at - a.note.at)
+  if (!candidates.length) return []
+  if (candidates.length > 1 && candidates[0].score < candidates[1].score * 1.4) return []
+  return [candidates[0].note]
+}
+
 // Local semantic fallback. Only the public character table is shared across projects.
 // A lone comparison or quantifier is weak evidence even when rare in this project.
 const VAGUE = new Set('一点 一样 那样 这个 时候 起来 那些 以前 有点 比较 部分 各种 大概 一般 用户 客户 反馈 投诉'.split(' '))
@@ -1288,9 +1358,9 @@ function hint(notes, earlier, zh, kind, currentAgent = '') {
  * Validate summaries and title-only hints against one host snapshot. An entry missing from the
  * latest 200 may merely be older, so omit it here without deleting it. No per-title round trips.
  * @param {State} state @param {string} project @param {string} except @param {boolean} summaries @param {boolean} quoted
- * @param {number} days @param {number} count @param {number} now
+ * @param {number} days @param {number} count @param {number} now @param {boolean} [follow]
  */
-async function available(state, project, except, summaries, quoted, days, count, now) {
+async function available(state, project, except, summaries, quoted, days, count, now, follow = false) {
   const oldest = now - days * DAY
   const notes = Object.values(state.notes).filter(n => n.project === project && n.at >= oldest && current(state, n))
     .sort((a, b) => b.at - a.at).slice(0, count).filter(n => n.id !== except && n.title && !n.dull)
@@ -1310,13 +1380,14 @@ async function available(state, project, except, summaries, quoted, days, count,
     const at = Math.max(note.at, s.lastTurn?.endedAt ?? 0)
     const active = busy(s)
     const detail = summaries && at === note.at && !note.dirty && !active
-    const fallback = summaries && !active && !note.waiting && (!detail || (!note.summary && !note.words))
+    const fallback = !follow && summaries && !active && !note.waiting && (!detail || (!note.summary && !note.words))
       ? localCueText(note.id, project, now, title)
       : ''
     return [{
       ...note, source: note, at, active, title, fullTitle, agent: s.agent ?? '',
-      summary: detail ? note.summary : '',
-      words: detail && note.words ? note.words : fallback,
+      summary: !follow && detail ? note.summary : '',
+      summaryText: follow && detail ? note.summary : '',
+      words: !follow && detail && note.words ? note.words : fallback,
     }]
   }).sort((a, b) => b.at - a.at)
 }
@@ -1423,7 +1494,9 @@ kettu.on('session.beforeSend', async ({ sessionId, session, text }) => {
     if (match.selected.some(n => !n || !current(state, n))) return
     const sourceId = match.ids[0]
     const seenLink = state.links.some(([to, from]) => to === sessionId && from === sourceId)
-    const upgrade = !!(follow && intent && weakHints.has(weakKey(sessionId, sourceId)))
+    const cue = follow && intent ? normalized(query).replace(POLITE, '') : ''
+    const explicitBack = !!(cue && (HISTORY.test(cue) || /^(?:resume\b|说回|回到|聊回)/.test(cue)))
+    const upgrade = !!(explicitBack && weakHints.has(weakKey(sessionId, sourceId)))
     if (follow && (state.muted.includes(sessionId) || (seenLink && !upgrade))) return
     rememberHints(state, sessionId, match.ids)
     for (const id of match.ids) {
@@ -1459,12 +1532,16 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
     follow ? on('followUp', true) : false,
   ])
   if (!attach || (follow && (!adaptive || !allowFollow)) || preferenceRevision !== revision) return
-  // Automatic follow-ups rank live titles only, even with an explicit historical reference.
-  let notes = await available(state, project, sessionId, summaries && !follow, !!intent?.title, days, count, started)
+  // Automatic follow-ups rank live titles first; up-to-date saved summaries only serve as a
+  // strict title-aligned fallback and are never attached on follow-up turns.
+  let notes = await available(state, project, sessionId, summaries, !!intent?.title, days, count, started, follow)
   if (preferenceRevision !== revision || !currentReceiver(state, sessionId, project) || !notes.length) return
   const sources = new Map(notes.map(n => [n.id, n.source]))
   for (const note of notes) {
-    if (!show) note.summary = ''
+    if (!show) {
+      note.summary = ''
+      note.summaryText = ''
+    }
     if (!keywords) note.words = ''
   }
   const range = intent?.range
@@ -1546,6 +1623,9 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
         if (!strict && !sure.length && intent) {
           const anchored = maybe.filter(n => matches.get(n)?.some(t => !VAGUE.has(t) && containsName(n.title, t)))
           if (anchored.length === 1) chosen = anchored
+        }
+        if (!strict && !chosen.length && !intent?.title && !intent?.range && summaries && show) {
+          chosen = followSummaryMatch(topic, notes, semantic, started)
         }
       } else if (!strict && !sure.length) {
         // A named subject never falls back to the latest unrelated session.

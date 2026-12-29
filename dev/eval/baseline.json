@@ -47,9 +47,9 @@
     "dialogue": {
       "turns": 77,
       "wanted": 15,
-      "hits": 12,
-      "first": 12,
-      "clean": 12,
+      "hits": 14,
+      "first": 14,
+      "clean": 14,
       "withSummary": 5,
       "wrongSummary": 0,
       "quiet": 62,
@@ -59,7 +59,7 @@
       "chatsWithQuietTurns": 22,
       "disturbed": 1,
       "disturbedTwice": 0,
-      "chars": 2867,
+      "chars": 3268,
       "byGroup": {
         "同词新题": {
           "quiet": 15,
@@ -95,9 +95,9 @@
         },
         "隐式唤醒": {
           "wanted": 9,
-          "hits": 6,
-          "first": 6,
-          "clean": 6,
+          "hits": 8,
+          "first": 8,
+          "clean": 8,
           "withSummary": 2
         },
         "明确禁用": {
@@ -111,10 +111,6 @@
   "failures": [
     "dialogue/context-shop/2/miss",
     "dialogue/context-shop/2/notFirst",
-    "dialogue/late-csv/3/miss",
-    "dialogue/late-csv/3/notFirst",
-    "dialogue/upgrade/1/noise",
-    "dialogue/video/2/miss",
-    "dialogue/video/2/notFirst"
+    "dialogue/upgrade/1/noise"
   ]
 }
