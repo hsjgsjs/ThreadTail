@@ -63,7 +63,7 @@ test('a related first message gets a short hint that leads back to the session',
   assert.match(text, /登录接口限流/)
   assert.match(text, /id: a/)
   assert.match(text, /read_session_history/)
-  assert.match(text.split('\n')[0], /任务以上面的用户消息为准/)
+  assert.match(text.split('\n')[0], /以用户消息为准/)
   assert.ok(text.indexOf('登录接口限流') < text.indexOf('CSV export'), 'what shares words comes first')
   assert.doesNotMatch(text, /^[#*-]/m)
   assert.ok(Array.from(text).length <= 800)
@@ -1375,7 +1375,7 @@ test('of the earlier sessions the titles come along in one short line', async ()
   const line = text.split('\n').at(-2)
   assert.match(line, /^更早的会话标题，需要时用 list_sessions 按标题查 id：旧事0；旧事1；[^\n]*旧事19$/)
   assert.doesNotMatch(line, /摘要|关键词|甲的事/)
-  assert.match(text.split('\n').at(-1), /^只有原会话/)
+  assert.match(text.split('\n').at(-1), /^会影响回答时才/)
   const long = old.map((one) => ({ ...one, title: `${one.title}${'长'.repeat(35)}` }))
   const cut = (await first(load([...latestFour(), ...long]), '你好，看看这个')).attach[0].text
   assert.ok(Array.from(cut.split('\n').at(-2)).length <= 340)
@@ -1768,10 +1768,10 @@ test('strong, weak and wide hints use distinct framing and quiet ignore rules', 
   assert.doesNotMatch(strongEn.text, /most likely unrelated|latest sessions/)
 
   const weakZh = (await first(load([LOGIN, EXPORT], smart), 'Redis 怎么配')).attach[0]
-  assert.match(weakZh.text, /不要向用户提起/)
+  assert.match(weakZh.text, /无关则不提/)
 
   const weakEn = (await first(load([LOGIN, EXPORT], smart), 'how to tune redis')).attach[0]
-  assert.match(weakEn.text, /do not mention them/)
+  assert.match(weakEn.text, /never mention unrelated/)
 
   const wideZh = (await first(load([LOGIN, EXPORT]), '帮我写个生日贺卡')).attach[0]
   assert.match(wideZh.text, /多半与本次无关/)
@@ -1940,6 +1940,41 @@ test('two isolated pairs in generated text alone never disclose details or erase
   const corroborated = { ...bus, title: '异地退还公交卡' }
   assert.match((await first(load([corroborated], smart), '异地办理销户')).attach[0].text, /指定服务网点/)
   assert.match((await first(load([bus], smart), '指定服务网点')).attach[0].text, /办理销卡/)
+})
+
+test('stray words in a long question bring no old chat, unless the user refers back', async () => {
+  const notes = [note('perm', '后台权限模型', '按角色控制菜单，设计了三张表。', { words: '安全审核, 底层工具, 财务页面' }), ...mixedTopics]
+  const q = '很多人用大模型做游戏移植和底层工具的反编译，不是有安全审核吗，为什么还是可以做，到底拦的是什么'
+  for (const options of [STRICT, { settings: { adaptive: true, semantic: false } }]) {
+    assert.equal(await reviewHint(notes, q, options), '')
+  }
+  // Matching by meaning may still guess. It then gives a title and says that it is a guess.
+  assert.doesNotMatch(await reviewHint(notes, q), /可能直接相关|三张表/)
+  assert.match(await reviewHint(notes, '[回忆] ' + q), /id: perm/)
+  // The topic itself, in the title, still counts however long the question is.
+  const asked = '运营反馈新来的同事能看到财务的页面，帮我检查一下后台权限模型里角色和菜单的对应关系是不是配错了'
+  const hint = await reviewHint(notes, asked)
+  assert.match(hint, /可能直接相关/)
+  assert.match(hint, /id: perm/)
+  assert.match(hint, /三张表/)
+})
+
+test('a match by generated keywords alone keeps the ID but claims nothing and shares no summary', async () => {
+  const notes = [note('perm', '后台权限模型', '按角色控制菜单，设计了三张表。', { words: '安全审核, 底层工具, 财务页面' }), ...mixedTopics]
+  for (const options of [smart, STRICT]) {
+    const hint = await reviewHint(notes, '安全审核 底层工具', options)
+    assert.match(hint, /id: perm/)
+    assert.match(hint, /未必有关/)
+    assert.doesNotMatch(hint, /可能直接相关|三张表/)
+  }
+})
+
+test('hints ask to name a chat that was used and stay brief around the rows', async () => {
+  for (const [query, zh] of [['登录接口限流的 Redis 计数怎么写的', true], ['CSV export --json option', false], ['继续', true]]) {
+    const lines = (await reviewHint([LOGIN, EXPORT], /** @type {string} */ (query))).split('\n')
+    assert.match(lines.at(-1) ?? '', zh ? /哪个会话/ : /Name (?:a|the) chat/, String(query))
+    assert.ok(Array.from(lines[0] + lines.at(-1)).length <= (zh ? 190 : 330), String(query))
+  }
 })
 
 test('a single identifier still matches locally even with unrelated Chinese words around it', async () => {
