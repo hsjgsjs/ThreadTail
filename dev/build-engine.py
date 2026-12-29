@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Cross-platform build & verification script for ThreadTail's on-device CPU semantic worker.
-Supports Linux (x64/arm64 -> .tar.gz), macOS (arm64/x64 -> .app in .tar.gz), and Windows (x64 -> .zip).
+Supports Linux (x64/arm64 -> .tar.gz), macOS (arm64 -> .app in .tar.gz), and Windows (x64 -> .zip).
 Takes SHA-256 pinned inputs with zero network access during compilation."""
+import gzip
 import hashlib
 import json
 import os
 import platform
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -23,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / 'native'
 VERSION = '1.24.3'
 MAC_BUNDLE = 'ThreadTailRank.app'
+MAC_MIN_VERSION = '14.0'
+WIN_CRT_DLLS = ('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
 
 
 def verify_inputs(folder: Path):
@@ -81,8 +85,15 @@ inline Kind boundary(char32_t code) {
     )
 
 
+def load_recall_corpus():
+    cached = os.environ.get('RECALL_CASES_JSON')
+    if cached:
+        return json.loads(Path(cached).read_text(encoding='utf-8'))
+    return json.loads(subprocess.check_output(['node', 'dev/recall.mjs', 'all', '--cases'], cwd=ROOT))
+
+
 def check_tokens(tok: Tokenizer, exe: Path):
-    corpus = json.loads(subprocess.check_output(['node', 'dev/recall.mjs', 'all', '--cases'], cwd=ROOT))
+    corpus = load_recall_corpus()
     cases = [q['text'] for q in corpus['queries']]
     cases += [' '.join(n[field] for field in ('title', 'summary', 'words')) for n in corpus['notes']]
     cases += [
@@ -105,11 +116,10 @@ def check_tokens(tok: Tokenizer, exe: Path):
 
 
 def check_worker(exe: Path):
-    corpus = json.loads(subprocess.check_output(['node', 'dev/recall.mjs', 'all', '--cases'], cwd=ROOT))
+    corpus = load_recall_corpus()
     docs = [' '.join(n[f] for f in ('title', 'summary', 'words') if n.get(f)) for n in corpus['notes'][:30]]
     queries = [q['text'] for q in corpus['queries'][:15]]
 
-    # Protocol & error-resilience sanity check
     trial = (
         json.dumps({'id': 1, 'q': '登录失败', 'docs': ['导出表格', '登录失败']}, ensure_ascii=False)
         + '\nnot-json\n'
@@ -123,7 +133,6 @@ def check_worker(exe: Path):
     if got[2] is not None or got[3] != {'id': 2, 'scores': got[1]['scores']}:
         raise ValueError(f'Unexpected worker recovery/cache reply: {got[2:]}')
 
-    # Cold vs warm cache timing check
     proc = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert proc.stdin and proc.stdout
     assert json.loads(proc.stdout.readline().decode('utf-8')) == {'ready': True}
@@ -160,6 +169,27 @@ def write_ort_model(inputs: Path, dest: Path):
     ort.InferenceSession(str(inputs / 'model_quantized.onnx'), options, providers=['CPUExecutionProvider'])
 
 
+def parse_ver(v: str):
+    return tuple(int(p) for p in v.split('.'))
+
+
+def check_linux_symbols(exe: Path):
+    if not shutil.which('objdump'):
+        return
+    out = subprocess.check_output(['objdump', '-T', str(exe)], text=True)
+    glibc = [parse_ver(m) for m in re.findall(r'GLIBC_(\d+\.\d+(?:\.\d+)?)', out)]
+    glibcxx = [parse_ver(m) for m in re.findall(r'GLIBCXX_(\d+\.\d+(?:\.\d+)?)', out)]
+    max_glibc = max(glibc) if glibc else (0, 0)
+    max_glibcxx = max(glibcxx) if glibcxx else (0, 0)
+    print(f'ELF symbol ceilings: GLIBC_{".".join(map(str, max_glibc))}, GLIBCXX_{".".join(map(str, max_glibcxx))}')
+    limit_glibc = os.environ.get('MAX_GLIBC')
+    limit_glibcxx = os.environ.get('MAX_GLIBCXX')
+    if limit_glibc and max_glibc > parse_ver(limit_glibc):
+        raise ValueError(f'GLIBC {max_glibc} exceeds allowed ceiling {limit_glibc}')
+    if limit_glibcxx and max_glibcxx > parse_ver(limit_glibcxx):
+        raise ValueError(f'GLIBCXX {max_glibcxx} exceeds allowed ceiling {limit_glibcxx}')
+
+
 def build_linux(inputs: Path, stage: Path, work: Path, tok: Tokenizer):
     runtime = Path(ort.__file__).parent
     shutil.copyfile(runtime / 'capi' / f'libonnxruntime.so.{VERSION}', stage / 'libonnxruntime.so.1')
@@ -184,6 +214,7 @@ def build_linux(inputs: Path, stage: Path, work: Path, tok: Tokenizer):
         ],
         check=True,
     )
+    check_linux_symbols(exe)
     check_tokens(tok, exe)
     check_worker(exe)
 
@@ -205,7 +236,7 @@ def build_macos(inputs: Path, stage: Path, work: Path, tok: Tokenizer):
         'CFBundlePackageType': 'APPL',
         'CFBundleShortVersionString': '2.0.0',
         'CFBundleVersion': '2.0.0',
-        'LSBackgroundOnly': True,
+        'LSMinimumSystemVersion': MAC_MIN_VERSION,
         'LSUIElement': True,
     }
     with (contents / 'Info.plist').open('wb') as f:
@@ -225,19 +256,21 @@ def build_macos(inputs: Path, stage: Path, work: Path, tok: Tokenizer):
     os.chmod(dylib_dst, 0o755)
     subprocess.run(['install_name_tool', '-id', f'@rpath/{dylib_name}', str(dylib_dst)], check=True)
 
+    # All non-code data files live in Contents/Resources so codesign seals them in CodeResources
+    # instead of extended attributes (which tar archives strip).
     shutil.copyfile(runtime / 'LICENSE', resources / 'LICENSE.onnxruntime')
     shutil.copyfile(runtime / 'ThirdPartyNotices.txt', resources / 'ThirdPartyNotices.txt')
     for name in ('LICENSE.bge', 'LICENSE.json'):
         shutil.copyfile(inputs / name, resources / name)
-
     vocab = [tok.id_to_token(i) for i in range(tok.get_vocab_size())]
-    (macos / 'vocab.txt').write_text('\n'.join(vocab) + '\n', encoding='utf-8')
-    write_ort_model(inputs, macos / 'embedding.ort')
+    (resources / 'vocab.txt').write_text('\n'.join(vocab) + '\n', encoding='utf-8')
+    write_ort_model(inputs, resources / 'embedding.ort')
 
     exe = macos / 'threadtail-rank'
     subprocess.run(
         [
             'clang++', '-std=c++17', '-O3', '-Wall', '-Wextra',
+            f'-mmacosx-version-min={MAC_MIN_VERSION}',
             '-I', str(inputs), '-I', str(work),
             str(NATIVE / 'engine.cpp'),
             str(dylib_dst),
@@ -247,16 +280,36 @@ def build_macos(inputs: Path, stage: Path, work: Path, tok: Tokenizer):
         check=True,
     )
     subprocess.run(['strip', '-x', str(exe)], check=True)
-    # Ensure binary loads the bundled dylib via @rpath, never an absolute build path
     otool = subprocess.check_output(['otool', '-L', str(exe)], text=True)
     for line in otool.splitlines()[1:]:
         dep = line.strip().split(' ')[0]
         if 'onnxruntime' in dep and not dep.startswith('@rpath/'):
             subprocess.run(['install_name_tool', '-change', dep, f'@rpath/{dylib_name}', str(exe)], check=True)
 
-    subprocess.run(['codesign', '--force', '--deep', '--sign', '-', str(app)], check=True)
+    sign_id = os.environ.get('APPLE_SIGN_IDENTITY', '').strip() or '-'
+    sign_flags = ['codesign', '--force', '--sign', sign_id]
+    if sign_id != '-':
+        sign_flags += ['--options', 'runtime', '--timestamp']
+    # Sign nested dylib explicitly before the .app bundle (Apple deprecates --deep for signing).
+    subprocess.run(sign_flags + [str(dylib_dst)], check=True)
+    subprocess.run(sign_flags + [str(app)], check=True)
+    subprocess.run(['codesign', '--verify', '--deep', '--strict', str(app)], check=True)
     check_tokens(tok, exe)
     check_worker(exe)
+
+
+def find_win_crt_dll(name: str, runtime: Path) -> Path:
+    candidates = [runtime / 'capi' / name]
+    redist = os.environ.get('VCToolsRedistDir', '')
+    if redist:
+        for hit in sorted((Path(redist) / 'x64').glob(f'Microsoft.VC*.CRT/{name}')):
+            candidates.append(hit)
+    sys32 = Path(os.environ.get('SystemRoot', r'C:\Windows')) / 'System32' / name
+    candidates.append(sys32)
+    for p in candidates:
+        if p.is_file():
+            return p
+    raise FileNotFoundError(f'Required Windows VC++ runtime DLL not found: {name}')
 
 
 def build_windows(inputs: Path, stage: Path, work: Path, tok: Tokenizer):
@@ -266,6 +319,8 @@ def build_windows(inputs: Path, stage: Path, work: Path, tok: Tokenizer):
     if not dll_src.is_file() or not lib_src.is_file():
         raise FileNotFoundError('Windows build requires onnxruntime.dll and onnxruntime.lib in inputs dir')
     shutil.copyfile(dll_src, stage / 'onnxruntime.dll')
+    for dll_name in WIN_CRT_DLLS:
+        shutil.copyfile(find_win_crt_dll(dll_name, runtime), stage / dll_name)
     shutil.copyfile(runtime / 'LICENSE', stage / 'LICENSE.onnxruntime')
     shutil.copyfile(runtime / 'ThirdPartyNotices.txt', stage / 'ThirdPartyNotices.txt')
     for name in ('LICENSE.bge', 'LICENSE.json'):
@@ -293,18 +348,25 @@ def build_windows(inputs: Path, stage: Path, work: Path, tok: Tokenizer):
 
 
 def pack_tar_gz(stage: Path, output: Path):
-    with tarfile.open(output, 'x:gz', format=tarfile.USTAR_FORMAT) as archive:
-        for file in sorted(stage.rglob('*')):
-            if not file.is_file():
-                continue
-            rel = file.relative_to(stage).as_posix()
-            info = archive.gettarinfo(str(file), arcname=rel)
-            info.uid = info.gid = info.mtime = 0
-            info.uname = info.gname = ''
-            is_exec = file.name == 'threadtail-rank' or file.suffix == '.dylib' or file.name.startswith('libonnxruntime')
-            info.mode = 0o755 if is_exec else 0o644
-            with file.open('rb') as stream:
-                archive.addfile(info, stream)
+    # Deterministic gzip header (mtime=0, filename='') + USTAR tar metadata across runs.
+    with output.open('xb') as raw:
+        with gzip.GzipFile(filename='', mode='wb', fileobj=raw, mtime=0) as gz:
+            with tarfile.open(fileobj=gz, mode='w', format=tarfile.USTAR_FORMAT) as archive:
+                for file in sorted(stage.rglob('*')):
+                    if not file.is_file():
+                        continue
+                    rel = file.relative_to(stage).as_posix()
+                    info = archive.gettarinfo(str(file), arcname=rel)
+                    info.uid = info.gid = info.mtime = 0
+                    info.uname = info.gname = ''
+                    is_exec = (
+                        file.name == 'threadtail-rank'
+                        or file.suffix == '.dylib'
+                        or file.name.startswith('libonnxruntime')
+                    )
+                    info.mode = 0o755 if is_exec else 0o644
+                    with file.open('rb') as stream:
+                        archive.addfile(info, stream)
 
 
 def pack_zip(stage: Path, output: Path):
@@ -319,6 +381,15 @@ def pack_zip(stage: Path, output: Path):
             archive.writestr(entry, file.read_bytes(), compress_type=ZIP_DEFLATED, compresslevel=9)
 
 
+def verify_macos_archive_signature(archive_path: Path):
+    with TemporaryDirectory() as td:
+        with tarfile.open(archive_path, 'r:gz') as tar:
+            tar.extractall(td, filter='data')
+        unpacked_app = Path(td) / MAC_BUNDLE
+        subprocess.run(['codesign', '--verify', '--deep', '--strict', str(unpacked_app)], check=True)
+        print('Verified macOS bundle signature survives tar.gz extraction')
+
+
 def main():
     if len(sys.argv) != 3:
         sys.exit('Usage: python dev/build-engine.py <input dir> <new output.tar.gz|.zip>')
@@ -327,8 +398,8 @@ def main():
     machine = platform.machine().lower()
     if sys.platform == 'linux' and machine not in ('aarch64', 'arm64', 'x86_64', 'amd64'):
         sys.exit(f'Unsupported Linux arch: {machine}')
-    if sys.platform == 'darwin' and machine not in ('arm64', 'x86_64'):
-        sys.exit(f'Unsupported macOS arch: {machine}')
+    if sys.platform == 'darwin' and machine != 'arm64':
+        sys.exit(f'Unsupported macOS arch (onnxruntime {VERSION} provides arm64 only): {machine}')
     if sys.platform == 'win32' and machine not in ('amd64', 'x86_64'):
         sys.exit(f'Unsupported Windows arch: {machine}')
 
@@ -353,6 +424,7 @@ def main():
         elif sys.platform == 'darwin':
             build_macos(inputs, stage, work, tok)
             pack_tar_gz(stage, output)
+            verify_macos_archive_signature(output)
         elif sys.platform == 'win32':
             build_windows(inputs, stage, work, tok)
             pack_zip(stage, output)

@@ -277,6 +277,10 @@ try {
   const tr = await runSuite('title_recall', 'sample', trData)
   console.log('ON_SUITES:', JSON.stringify([ev, pa, tr]))
   assert(ev.found >= 18 && pa.found >= 18 && tr.found >= 18, 'Expected major paraphrase uplift')
+  assert(enhanced.summary.unrelated <= 2, 'Too many unrelated recall hints: ' + enhanced.summary.unrelated)
+  assert(ev.fresh <= 5, 'Too many everyday fresh false hints: ' + ev.fresh)
+  assert(pa.fresh <= 3, 'Too many paraphrase fresh false hints: ' + pa.fresh)
+  assert(tr.near <= 12, 'Too many title-recall near false hints: ' + tr.near)
 
   if (process.platform === 'linux') {
     console.log(readFileSync('/proc/' + child.pid + '/status', 'utf8').match(/VmRSS:.*/)[0].trim())

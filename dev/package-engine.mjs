@@ -162,7 +162,7 @@ function main() {
   const trialTitle = args.includes('--trial-title')
   const vIdx = args.indexOf('--version')
   const version = vIdx >= 0 ? args[vIdx + 1] : null
-  const clean = args.filter((a, i) => a !== '--force' && a !== '--trial-title' && i !== vIdx && i !== vIdx + 1)
+  const clean = args.filter((a, i) => a !== '--force' && a !== '--trial-title' && (vIdx < 0 || (i !== vIdx && i !== vIdx + 1)))
 
   if (clean[0] === '--release' && clean.length === 3) {
     const programs = JSON.parse(readFileSync(clean[1], 'utf8'))

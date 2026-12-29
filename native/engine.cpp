@@ -113,6 +113,17 @@ static fs::path executable_dir() {
 #endif
 }
 
+// On macOS app bundles, non-code resources live in Contents/Resources so codesign seals them
+// in CodeResources rather than extended attributes (which tar archives do not preserve).
+static fs::path resource_dir() {
+    const auto dir = executable_dir();
+#ifdef __APPLE__
+    const auto res = dir.parent_path() / "Resources";
+    if (fs::exists(res / "vocab.txt")) return res;
+#endif
+    return dir;
+}
+
 class Tokenizer {
     std::unordered_map<std::u32string, int64_t> vocab;
     const std::array<std::u32string, 5> special{U"[PAD]", U"[UNK]", U"[CLS]", U"[SEP]", U"[MASK]"};
@@ -332,7 +343,7 @@ int main(int argc, char** argv) try {
     setrlimit(RLIMIT_CORE, &rl);
 #endif
 
-    const auto base = executable_dir();
+    const auto base = resource_dir();
     Tokenizer tokenizer(base / "vocab.txt");
     std::string line;
     if (argc == 2 && std::string(argv[1]) == "--tokens") {

@@ -1,4 +1,4 @@
-name: Build On-Device Engine (5 Platforms)
+name: Build On-Device Engine (4 Platforms)
 
 on:
   push:
@@ -10,7 +10,7 @@ on:
         required: true
         default: 'v2.0.0'
       publish_release:
-        description: 'Create/update GitHub Release with attested platform archives'
+        description: 'Create/update a DRAFT GitHub Release with attested platform archives'
         type: boolean
         default: false
 
@@ -35,26 +35,33 @@ jobs:
             arch: x64
             archive: threadtail-rank-linux-x64.tar.gz
             run: threadtail-rank
+            manylinux_image: quay.io/pypa/manylinux_2_28_x86_64
+            ort_whl_sha256: b354afce3333f2859c7e8706d84b6c552beac39233bcd3141ce7ab77b4cabb5d
+            tok_whl_sha256: 51b7eabb104f46c1c50b486520555715457ae833d5aee9ff6ae853d1130506ff
           - runner: ubuntu-24.04-arm
             platform: linux
             arch: arm64
             archive: threadtail-rank-linux-arm64.tar.gz
             run: threadtail-rank
-          - runner: macos-14
+            manylinux_image: quay.io/pypa/manylinux_2_28_aarch64
+            ort_whl_sha256: 0a9847b870b6cb462652b547bc98c49e0efb67553410a082fde1918a38707452
+            tok_whl_sha256: 39b376f5a1aee67b4d29032ee85511bbd1b99007ec735f7f35c8a2eb104eade5
+          - runner: macos-15
             platform: darwin
             arch: arm64
             archive: threadtail-rank-darwin-arm64.tar.gz
             run: ThreadTailRank.app
-          - runner: macos-15-intel
-            platform: darwin
-            arch: x64
-            archive: threadtail-rank-darwin-x64.tar.gz
-            run: ThreadTailRank.app
+            manylinux_image: ''
+            ort_whl_sha256: 0d244227dc5e00a9ae15a7ac1eba4c4460d7876dfecafe73fb00db9f1d914d91
+            tok_whl_sha256: 5e2f601a8e0cd5be5cc7506b20a79112370b9b3e9cb5f13f68ab11acd6ca7d60
           - runner: windows-2022
             platform: win32
             arch: x64
             archive: threadtail-rank-win32-x64.zip
             run: threadtail-rank.exe
+            manylinux_image: ''
+            ort_whl_sha256: 44ea708c34965439170d811267c51281d3897ecfc4aa0087fa25d4a4c3eb2e4a
+            tok_whl_sha256: 475d807a5c3eb72c59ad9b5fcdb254f6e17f53dfcbb9903233b0dfa9c943b597
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -67,25 +74,23 @@ jobs:
           package-manager-cache: false
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.platform != 'linux'
         with:
           python-version: '3.12'
 
       - name: Configure MSVC toolchain on Windows
         if: matrix.platform == 'win32'
-        uses: ilammy/msvc-dev-cmd@v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
         with:
           arch: x64
 
-      - name: Install pinned Python build dependencies
-        run: python -m pip install --no-cache-dir onnxruntime==1.24.3 tokenizers==0.21.4
-
-      - name: Fetch and verify pinned upstream inputs
+      - name: Fetch and SHA-256 verify pinned upstream inputs
         shell: bash
         run: |
           set -euo pipefail
           WORK="$RUNNER_TEMP/engine-inputs"
           mkdir -p "$WORK"
-          hf="https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/main"
+          hf="https://huggingface.co/Xenova/bge-small-zh-v1.5/resolve/75c43b069aac4d136ba6bc1122f995fedcfd2781"
           raw="https://raw.githubusercontent.com"
           curl --http1.1 -fsSL --retry 4 --retry-delay 2 "$hf/onnx/model_quantized.onnx" -o "$WORK/model_quantized.onnx"
           curl --http1.1 -fsSL --retry 4 --retry-delay 2 "$hf/tokenizer.json" -o "$WORK/tokenizer.json"
@@ -95,15 +100,19 @@ jobs:
           done
           curl --http1.1 -fsSL --retry 4 --retry-delay 2 "$raw/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp" -o "$WORK/json.hpp"
           curl --http1.1 -fsSL --retry 4 --retry-delay 2 "$raw/nlohmann/json/v3.12.0/LICENSE.MIT" -o "$WORK/LICENSE.json"
-          curl --http1.1 -fsSL --retry 4 --retry-delay 2 "$raw/FlagOpen/FlagEmbedding/master/LICENSE" -o "$WORK/LICENSE.bge"
+          curl --http1.1 -fsSL --retry 4 --retry-delay 2 "$raw/FlagOpen/FlagEmbedding/897baa67c0ffddbfccf4e6776ff55310d67809d4/LICENSE" -o "$WORK/LICENSE.bge"
           if [ "${{ matrix.platform }}" = "win32" ]; then
             curl --http1.1 -fsSL --retry 4 --retry-delay 2 \
               "https://github.com/microsoft/onnxruntime/releases/download/v1.24.3/onnxruntime-win-x64-1.24.3.zip" \
               -o "$WORK/ort-win-x64.zip"
             WORK_DIR="$WORK" python -c '
-          import os, pathlib, zipfile
+          import hashlib, os, pathlib, zipfile
           work = pathlib.Path(os.environ["WORK_DIR"])
-          with zipfile.ZipFile(work / "ort-win-x64.zip") as z:
+          zpath = work / "ort-win-x64.zip"
+          want = "4fbfb85d0e9de9bb6fb8a9866a7cb477cbad404d889b236931bf3f5d547e5f48"
+          got = hashlib.sha256(zpath.read_bytes()).hexdigest()
+          assert got == want, f"Windows ORT zip hash mismatch: {got}"
+          with zipfile.ZipFile(zpath) as z:
               for name in z.namelist():
                   if name.endswith("/lib/onnxruntime.dll"):
                       (work / "onnxruntime.dll").write_bytes(z.read(name))
@@ -112,16 +121,86 @@ jobs:
           '
             rm -f "$WORK/ort-win-x64.zip"
           fi
+          node dev/recall.mjs all --cases > "$WORK/recall-cases.json"
 
-      - name: Compile, verify 96/96 tokens + worker cache, and pack archive
+      - name: Install SHA-256 verified Python wheels (macOS / Windows)
+        if: matrix.platform != 'linux'
+        shell: bash
+        env:
+          ORT_SHA: ${{ matrix.ort_whl_sha256 }}
+          TOK_SHA: ${{ matrix.tok_whl_sha256 }}
+        run: |
+          set -euo pipefail
+          WDIR="$RUNNER_TEMP/wheels"
+          mkdir -p "$WDIR"
+          python -m pip download --no-deps --only-binary=:all: -d "$WDIR" onnxruntime==1.24.3 tokenizers==0.21.4
+          WDIR="$WDIR" python -c '
+          import hashlib, os, pathlib
+          wdir = pathlib.Path(os.environ["WDIR"])
+          ort_w = next(wdir.glob("onnxruntime-1.24.3-*.whl"))
+          tok_w = next(wdir.glob("tokenizers-0.21.4-*.whl"))
+          assert hashlib.sha256(ort_w.read_bytes()).hexdigest() == os.environ["ORT_SHA"], "ORT wheel SHA mismatch"
+          assert hashlib.sha256(tok_w.read_bytes()).hexdigest() == os.environ["TOK_SHA"], "tokenizers wheel SHA mismatch"
+          print("Verified wheel SHA-256s:", ort_w.name, tok_w.name)
+          '
+          python -m pip install --no-cache-dir --no-deps "$WDIR"/onnxruntime-1.24.3-*.whl "$WDIR"/tokenizers-0.21.4-*.whl
+          python -m pip install --no-cache-dir numpy flatbuffers packaging protobuf sympy coloredlogs
+
+      - name: Compile & verify Linux binary inside manylinux_2_28 container (GLIBC <= 2.28)
+        if: matrix.platform == 'linux'
+        shell: bash
+        env:
+          ORT_SHA: ${{ matrix.ort_whl_sha256 }}
+          TOK_SHA: ${{ matrix.tok_whl_sha256 }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          docker run --rm -i \
+            -v "$PWD:/repo" \
+            -v "$RUNNER_TEMP/engine-inputs:/inputs:ro" \
+            -w /repo \
+            -e ORT_SHA="$ORT_SHA" \
+            -e TOK_SHA="$TOK_SHA" \
+            -e ARCHIVE_NAME="${{ matrix.archive }}" \
+            -e RECALL_CASES_JSON="/inputs/recall-cases.json" \
+            -e MAX_GLIBC="2.28" \
+            -e MAX_GLIBCXX="3.4.29" \
+            "${{ matrix.manylinux_image }}" \
+            bash -euo pipefail <<'DOCKER_EOF' | tee "$RUNNER_TEMP/build.log"
+          PY=/opt/python/cp312-cp312/bin/python
+          WDIR=$(mktemp -d)
+          "$PY" -m pip download --no-deps --only-binary=:all: -d "$WDIR" onnxruntime==1.24.3 tokenizers==0.21.4
+          WDIR="$WDIR" "$PY" -c '
+          import hashlib, os, pathlib
+          wdir = pathlib.Path(os.environ["WDIR"])
+          ort_w = next(wdir.glob("onnxruntime-1.24.3-*.whl"))
+          tok_w = next(wdir.glob("tokenizers-0.21.4-*.whl"))
+          assert hashlib.sha256(ort_w.read_bytes()).hexdigest() == os.environ["ORT_SHA"], "ORT wheel SHA mismatch"
+          assert hashlib.sha256(tok_w.read_bytes()).hexdigest() == os.environ["TOK_SHA"], "tokenizers wheel SHA mismatch"
+          print("Verified manylinux wheels:", ort_w.name, tok_w.name)
+          '
+          "$PY" -m pip install --no-cache-dir --no-deps "$WDIR"/onnxruntime-1.24.3-*.whl "$WDIR"/tokenizers-0.21.4-*.whl
+          "$PY" -m pip install --no-cache-dir numpy flatbuffers packaging protobuf sympy coloredlogs
+          "$PY" dev/build-engine.py /inputs "out/$ARCHIVE_NAME"
+          DOCKER_EOF
+
+      - name: Compile & verify macOS / Windows binary
+        if: matrix.platform != 'linux'
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p out
-          python dev/build-engine.py "$RUNNER_TEMP/engine-inputs" "out/${{ matrix.archive }}" | tee "$RUNNER_TEMP/build.log"
+          RECALL_CASES_JSON="$RUNNER_TEMP/engine-inputs/recall-cases.json" \
+            python dev/build-engine.py "$RUNNER_TEMP/engine-inputs" "out/${{ matrix.archive }}" | tee "$RUNNER_TEMP/build.log"
+
+      - name: Emit platform manifest metadata
+        shell: bash
+        run: |
+          set -euo pipefail
           META=$(tail -n 1 "$RUNNER_TEMP/build.log")
           TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}"
-          META="$META" TAG="$TAG" REPO="${{ github.repository }}" PLAT="${{ matrix.platform }}" ARCH="${{ matrix.arch }}" RUN_TARGET="${{ matrix.run }}" python -c '
+          PY_BIN=$(command -v python || command -v python3)
+          META="$META" TAG="$TAG" REPO="${{ github.repository }}" PLAT="${{ matrix.platform }}" ARCH="${{ matrix.arch }}" RUN_TARGET="${{ matrix.run }}" "$PY_BIN" -c '
           import json, os
           meta = json.loads(os.environ["META"])
           repo, tag = os.environ["REPO"], os.environ["TAG"]
@@ -139,19 +218,19 @@ jobs:
           '
 
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: out/${{ matrix.archive }}
 
       - name: Upload platform archive & manifest metadata
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: engine-${{ matrix.platform }}-${{ matrix.arch }}
           path: out/*
           retention-days: 14
 
   assemble:
-    name: Assemble release manifest & validate package
+    name: Assemble 4-platform release manifest & validate package
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -170,13 +249,13 @@ jobs:
         with:
           python-version: '3.12'
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: engine-*
           path: release-assets
           merge-multiple: true
 
-      - name: Build programs.json and validate multi-platform native package
+      - name: Build programs.json, run tests, and validate 4-platform native package
         run: |
           set -euo pipefail
           TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}"
@@ -186,17 +265,18 @@ jobs:
           order = {'darwin': 0, 'win32': 1, 'linux': 2}
           entries = [json.loads(open(p, encoding='utf-8').read()) for p in sorted(glob.glob('release-assets/meta-*.json'))]
           entries.sort(key=lambda e: (order[e['platform']], e['arch']))
-          assert len(entries) == 5, f'Expected 5 platform entries, got {len(entries)}'
+          assert len(entries) == 4, f'Expected 4 platform entries, got {len(entries)}'
           open('release-assets/programs.json', 'w', encoding='utf-8').write(json.dumps(entries, indent=2) + '\n')
           print(json.dumps(entries, indent=2))
           PY
+          node --test test/*.test.mjs
           node dev/package-engine.mjs --release release-assets/programs.json dist/threadtail-v2-release --force --version "$VER"
           node dev/eval.mjs dist/threadtail-v2-release --check
           (cd dist/threadtail-v2-release && zip -rq "../../release-assets/threadtail-${VER}-native.zip" .)
           (cd release-assets && sha256sum threadtail-rank-* "threadtail-${VER}-native.zip" > SHA256SUMS.txt)
 
       - name: Upload assembled release bundle artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: threadtail-release-bundle
           path: |
@@ -206,7 +286,7 @@ jobs:
             release-assets/SHA256SUMS.txt
           retention-days: 30
 
-      - name: Publish GitHub Release (on v2.* tag or explicit dispatch)
+      - name: Publish Draft GitHub Release (refuses to overwrite non-draft releases)
         if: github.ref_type == 'tag' || inputs.publish_release == true
         env:
           GH_TOKEN: ${{ github.token }}
@@ -214,7 +294,17 @@ jobs:
           set -euo pipefail
           TAG="${{ github.ref_type == 'tag' && github.ref_name || inputs.release_tag }}"
           VER="${TAG#v}"
-          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "ThreadTail $VER" --notes "On-device semantic engine archives for Linux, macOS, and Windows." --draft
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            IS_DRAFT=$(gh release view "$TAG" --json isDraft -q .isDraft)
+            if [ "$IS_DRAFT" != "true" ]; then
+              echo "ERROR: Release $TAG is already published. Refusing to overwrite release assets." >&2
+              exit 1
+            fi
+          else
+            gh release create "$TAG" --title "ThreadTail $VER" \
+              --notes "On-device semantic engine archives for Linux (x64/arm64), macOS (arm64), and Windows (x64)." \
+              --draft
+          fi
           gh release upload "$TAG" --clobber \
             release-assets/threadtail-rank-* \
             "release-assets/threadtail-${VER}-native.zip" \

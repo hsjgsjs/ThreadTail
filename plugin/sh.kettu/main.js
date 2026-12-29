@@ -88,12 +88,14 @@ let previous = new WeakMap()
  * @type {Map<string, { project: string, first: string[], later: string[], at: number }>} */
 const localCues = new Map()
 /** Optional native semantic hooks supplied only when native/ranking.js is bundled.
- * @type {null | ((query: string, notes: Note[], chosen: Note[], weak: boolean, max: number, started: number, live: () => boolean, state: State) => Promise<{ chosen: Note[], weak: boolean } | null>)} */
+ * @type {null | ((query: string, rawInput: string, notes: Note[], chosen: Note[], weak: boolean, max: number, started: number, live: () => boolean, state: State) => Promise<{ chosen: Note[], weak: boolean } | null>)} */
 let refineLocal = null
 /** @type {null | ((state: State, zh: boolean) => Promise<import('../../vendor/plugin-api/index.d.ts').PageBlock[]>)} */
 let localModeBlocks = null
 /** @type {null | ((action: string, state: State, zh: boolean) => Promise<import('../../vendor/plugin-api/index.d.ts').ViewActionResult | null>)} */
 let handleLocalModeAction = null
+/** @type {null | (() => Promise<void>)} */
+let stopLocal = null
 /** Hints first attached only as an unrequested weak title guess; one explicit back-reference can confirm them.
  * @type {Set<string>} */
 const weakHints = new Set()
@@ -1134,12 +1136,14 @@ function exclude(state, id) {
   delete state.notes[id]
   localCues.delete(id)
   dropWeakHints(id)
+  if (stopLocal) void stopLocal()
 }
 
 // General knowledge, standalone utility tasks and explicitly separate greenfield work
 // should stay quiet unless the user asks for history or describes a project incident.
 const TOPIC_SWITCH = /(?:^|[，,。！？!?\s])(?:换个话题|换一个话题|另起一个话题|聊点别的|不聊这个了)(?:$|[，,。！？!?\s])/
-const SEPARATE_WORK = /(?:开个新方向|另开一个新|换个思路|从零(?:开始)?(?:设计|搭|做|写|构思)一个新|假设没有现有系统|给(?:另一个|另一家|另外一家|别家|一家新)[^，,。！？!?\s]{1,8}|教学动画|课堂(?:例子|案例|练习|投票器)|入门教程|初学者教程)/
+const SEPARATE_WORK = /(?:开个新方向|另开一个新|从零(?:开始)?(?:设计|搭|做|写|构思)一个新|假设没有现有系统|给(?:另一个|另一家|另外一家|别家|一家新)(?!(?:接口|页面|模块|组件|函数|方法|字段|参数|按钮|列表|表|库))[^，,。！？!?\s]{1,8}|教学动画|课堂(?:例子|案例|练习|投票器)|入门教程|初学者教程)/
+const SOFT_SEPARATE = /换个思路/
 const PROJECT_CUE = /我们|咱们|我(?:们)?的|线上|我们后台|咱们后台|从后台|后台导出|后台服务|刚才|之前|上次|上回|又|还(?:是|没|在)|报错|出错|失败|崩溃|乱码|丢行|变慢|很慢|卡死|卡顿|打不开|连不上|收不到|卖超|变红|掉线|失效|被刷|死锁|超时|漏洞|上线|改回去|跳错|没生效|全表扫描|没翻完|退回|偏色|空白页/
 const GENERAL_ASK = /(?:^|[，,。！？!?\s])(?:请)?(?:解释一下|介绍一下|科普一下|通俗(?:讲|解释)|想了解一下|从原理上说|什么是|写一个(?:匹配|验证|校验)[^，,。！？!?\n]{1,20}的正则|把这(?:段|句)[^，,。！？!?\n]{0,6}翻译成)|(?:(?:一般)?是做什么的|是什么原理|有什么(?:区别|不同|差别)|区别是什么|是什么规则|(?:怎么|如何)转义|一般(?:记录|包含|有)哪些(?:字段|类型|方法|参数)|教程里怎么(?:解释|说|写))/i
 const HOWTO_ASK = /(?:怎么|如何)(?:设置|配置|转义|处理|使用|写)|是什么规则|哪些字段/
@@ -1148,7 +1152,7 @@ const HOWTO_ASK = /(?:怎么|如何)(?:设置|配置|转义|处理|使用|写)|�
 function skipAutomatic(text) {
   const prose = proseOf(text)
   if (SEPARATE_WORK.test(prose)) return true
-  if ((TOPIC_SWITCH.test(prose) || GENERAL_ASK.test(prose)) && !PROJECT_CUE.test(prose)) return true
+  if ((TOPIC_SWITCH.test(prose) || GENERAL_ASK.test(prose) || SOFT_SEPARATE.test(prose)) && !PROJECT_CUE.test(prose)) return true
   return false
 }
 
@@ -1497,7 +1501,7 @@ kettu.on('session.beforeSend', async ({ sessionId, session, text }) => {
       }
       if (!followCandidate(query, intent)) return
     }
-    const match = await matchHint(state, keyOf(session), sessionId, query, intent, started, browse, follow, /[\u3400-\u9fff]/.test(start), session.agent ?? '', revision, summarizeOn, keywordsOn)
+    const match = await matchHint(state, keyOf(session), sessionId, query, intent, started, browse, follow, /[\u3400-\u9fff]/.test(start), session.agent ?? '', revision, summarizeOn, keywordsOn, input.slice(0, QUERY_CHARS * 2))
     if (!match || !currentReceiver(state, sessionId, keyOf(session)) || match.revision !== preferenceRevision) return
     if (match.selected.some(n => !n || !current(state, n))) return
     const sourceId = match.ids[0]
@@ -1531,8 +1535,8 @@ const currentReceiver = (state, id, project) => project in state.projects && !st
 /** @param {State} state @param {string} project @param {string} sessionId @param {string} query
  * @param {ReturnType<typeof continuation>} intent @param {number} started
  * @param {boolean} browse @param {boolean} follow @param {boolean} zh @param {string} [currentAgent]
- * @param {number} [revision] @param {boolean} [summaries] @param {boolean} [keywords] */
-async function matchHint(state, project, sessionId, query, intent, started, browse, follow, zh, currentAgent = '', revision = preferenceRevision, summaries = true, keywords = true) {
+ * @param {number} [revision] @param {boolean} [summaries] @param {boolean} [keywords] @param {string} [rawInput] */
+async function matchHint(state, project, sessionId, query, intent, started, browse, follow, zh, currentAgent = '', revision = preferenceRevision, summaries = true, keywords = true, rawInput = query) {
   const [attach, show, max, strict, adaptive, titles, semantic, days, count, allowFollow] = await Promise.all([
     on('attach', true), on('attachSummary', true),
     preference('maxAttach', 2), preference('onlyRelated', false), preference('adaptive', true),
@@ -1654,7 +1658,7 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   }
   if (refineLocal && useSemantic && !browse && !intent && !status && !wide && !strict && !follow && zh) {
     const live = () => revision === preferenceRevision && currentReceiver(state, sessionId, project)
-    const refined = await refineLocal(query, notes, chosen, weak, max, started, live, state)
+    const refined = await refineLocal(query, rawInput, notes, chosen, weak, max, started, live, state)
     if (refined && live()) {
       chosen = refined.chosen.filter((n) => {
         const s = sources.get(n.id)
@@ -2499,14 +2503,17 @@ kettu.on('view.action', async ({ action, row, values, locale }) => {
     batchPicker = null
     vectors = new WeakMap()
     previous = new WeakMap()
+    const prevProjects = { ...state.projects }
     const wanted = Array.isArray(values?.on) ? values.on : []
     const found = projects(state, (await directory()).sessions)
     state.projects = Object.fromEntries(
       wanted.filter((key) => found.has(key)).map((key) => [key, found.get(key) || (key === NO_PROJECT ? '' : key.slice(-24))]),
     )
+    const removedProject = Object.keys(prevProjects).some((key) => !(key in state.projects))
     await prune()
     await fill()
     await save()
+    if (removedProject && stopLocal) await stopLocal()
     const count = Object.keys(state.projects).length
     const held = Object.keys(state.notes).length
     const writingEnabled = await on('summarize', true)
@@ -2526,6 +2533,7 @@ kettu.on('view.action', async ({ action, row, values, locale }) => {
     }
     state.trouble = ''
     await save()
+    if (stopLocal) await stopLocal()
     return { notice: zh ? '已清除摘要和关键词，可手动补齐或等待新消息。' : 'Cleared. Fill gaps manually or wait for new turns.' }
   }
   if (action !== 'clear' && !(action === 'forget' && row)) return { error: `No action ${action}` }
@@ -2541,6 +2549,7 @@ kettu.on('view.action', async ({ action, row, values, locale }) => {
   }
   state.forgotten.push(...gone)
   await save()
+  if (stopLocal) await stopLocal()
   return {}
 })
 
