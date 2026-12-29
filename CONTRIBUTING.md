@@ -16,6 +16,7 @@
 
 ```sh
 node --test
+node dev/eval.mjs --check
 python3 dev/build-zh.py --check
 node dev/continuity.mjs
 node dev/everyday.mjs
@@ -23,10 +24,12 @@ node dev/paraphrases.mjs
 node dev/paraphrases.mjs --titles
 node dev/title-recall.mjs
 node dev/recall.mjs all
+node dev/long-questions.mjs
 ```
 
 - `node --test` 在模拟宿主内检查项目边界、临时会话、脱敏、首句与中途召回、手动摘要、删除清理和设置变更。涉及日期时请分别在 `UTC`、`Asia/Shanghai`、`America/Los_Angeles` 时区运行。
-- `continuity.mjs` 会在续聊排序、静默或摘要隔离不符合预期时返回失败。其他基准用于观察取舍。修改召回逻辑时请同时报告命中、误提示和误附摘要。
+- `eval.mjs --check` 对照固定基线，检查多轮召回时机、误提示和误附摘要。用 `--errors` 定位具体轮次，用 `--review` 导出主模型对照评分表。详见[召回与打扰评测](docs/EVALUATION.zh-CN.md)。
+- `continuity.mjs` 会在续聊排序、静默或摘要隔离不符合预期时返回失败。其余专项基准用于观察取舍。修改召回逻辑时请同时报告命中、误提示和误附摘要。
 - `recall-notes.json` 存放与虚构题目对应的固定样例。评测时不生成新摘要，也不调用外部模型。
 - 安装了 TypeScript 的开发机还可以运行 `tsc -p jsconfig.json`。可选的 QuickJS 宿主测试需要在本机备好对应版本的 Kettu 源码和开发依赖，运行 `node dev/host-check.mjs <Kettu 源码目录> [Kettu 依赖目录]`。
 

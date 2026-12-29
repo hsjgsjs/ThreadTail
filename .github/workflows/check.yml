@@ -39,3 +39,5 @@ jobs:
           (cd dist && sha256sum --check -- *.sha256)
           unzip -q dist/*.zip -d "$RUNNER_TEMP/threadtail"
           node dev/continuity.mjs "$RUNNER_TEMP/threadtail"
+      - name: Check recall timing and unwanted reminders
+        run: node dev/eval.mjs "$RUNNER_TEMP/threadtail" --check
