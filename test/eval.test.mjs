@@ -1,8 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { metrics, scoreTurn, gates, compare } from '../dev/eval/score.mjs'
+import { metrics, scoreTurn, gates, compare, compareEnhanced } from '../dev/eval/score.mjs'
+import { openEngine } from '../dev/eval/engine.mjs'
+import { localPlugin } from '../dev/package-engine.mjs'
 import { reviewForm, scoreReview } from '../dev/eval/review.mjs'
 import { delivery, preferences } from '../dev/eval/preferences.mjs'
 import { blindSelection } from '../dev/eval/blind.mjs'
@@ -130,4 +135,70 @@ test('offline runner covers paired probes, conversations and review scoring with
   assert.equal(groups['避免干扰'].worse, 5)
   form.cases[0].question = 'changed'
   assert.throws(() => scoreReview(form, turns), /Review prompts changed/)
+})
+
+test('the enhanced baseline is its own, and adds no fault that the classic one does not have', () => {
+  const load = name => JSON.parse(readFileSync(new URL('../dev/eval/' + name, import.meta.url), 'utf8'))
+  const base = load('baseline-enhanced.json'), classic = load('baseline.json')
+  assert.deepEqual(compareEnhanced(base, base, classic).regressions, [])
+  assert.ok(base.scored.length > 40)
+  const broken = change => {
+    const next = structuredClone(base)
+    change(next)
+    return compareEnhanced(base, next, classic).regressions
+  }
+  // Falling back to classic matching is a fault even if every answer happens to be right.
+  assert.deepEqual(broken(c => { c.scored = c.scored.slice(1) }), [base.scored[0] + '/notScored'])
+  // Neither may a new fault hide behind a baseline that was recorded with it.
+  const worse = structuredClone(base)
+  worse.failures.push('dialogue/context-shop/1/noise')
+  assert.deepEqual(compareEnhanced(worse, worse, classic).regressions, ['dialogue/context-shop/1/noise (not in classic mode)'])
+  // Rounding may move a total by two. More, or any further wrong summary, may not pass.
+  const set = (c, metric, by) => { c.sets.everyday.enhanced[metric] += by }
+  assert.deepEqual(broken(c => { set(c, 'hits', -2); set(c, 'noise', 2) }), [])
+  assert.equal(broken(c => set(c, 'hits', -3)).length, 1)
+  assert.equal(broken(c => set(c, 'noise', 3)).length, 1)
+  assert.equal(broken(c => set(c, 'wrongSummary', 1)).length, 1)
+  assert.equal(broken(c => { c.totals.probe.byGroup['首句换说法'].hits -= 3 }).length, 1)
+  // Classic probe matching is deterministic pure JS: any drop in hits, first or clean fails compare().
+  const classicDrop = structuredClone(classic)
+  classicDrop.totals.probe.byGroup['首句换说法'].hits -= 1
+  assert.deepEqual(compare(classic, classicDrop).regressions, ['probe/hits 31 → 30'])
+  // Classic sets inside enhanced eval also cannot regress silently.
+  assert.equal(broken(c => { c.sets.everyday.classic.hits -= 1 }).length, 1)
+  assert.throws(() => broken(c => { delete c.sets.everyday }), /Question sets changed/)
+})
+
+test('an enhanced evaluation without a working engine fails instead of measuring the classic mode', async () => {
+  const cli = fileURLToPath(new URL('../dev/eval.mjs', import.meta.url)), plugin = fileURLToPath(new URL('../plugin', import.meta.url))
+  const run = (...args) => spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8' })
+  const classic = run(plugin, '--enhanced', '--check')
+  assert.notEqual(classic.status, 0)
+  assert.match(classic.stderr, /no native\.programs/)
+  assert.match(run('--enhanced').stderr, /Usage/)
+  if (process.platform !== 'linux') return
+  const tmp = mkdtempSync(path.join(tmpdir(), 'threadtail-fake-'))
+  try {
+    const { manifest } = localPlugin({ archive: 'engine.tar.gz' })
+    writeFileSync(path.join(tmp, 'plugin.json'), JSON.stringify(manifest))
+    await assert.rejects(openEngine(tmp), /archive not found/)
+    const engine = body => {
+      const file = path.join(tmp, 'threadtail-rank')
+      writeFileSync(file, `#!${process.execPath}\n${body}`)
+      chmodSync(file, 0o755)
+      execFileSync('tar', ['-czf', path.join(tmp, 'engine.tar.gz'), '-C', tmp, 'threadtail-rank'])
+      return openEngine(tmp)
+    }
+    const ready = 'console.log(JSON.stringify({ ready: true }));'
+    await assert.rejects(engine('process.exit(3)'), /ended early \(3\)/)
+    const question = { q: '虚构的问题', docs: ['一', '二'] }
+    for (const [reply, message] of [['null', /no usable scores/], ['{"id":1,"scores":[0.5]}', /no usable scores/], ['', /ended early/]]) {
+      const e = await engine(`${ready} process.stdin.once('data', () => { ${reply ? `console.log('${reply}')` : 'process.exit(0)'} })`)
+      await assert.rejects(e.score(question), message)
+      assert.equal(e.used.requests, 0)
+      await e.close()
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true })
+  }
 })

@@ -36,8 +36,51 @@ jobs:
       - name: Build and check the install ZIP
         run: |
           python3 dev/package.py
+          node dev/release.mjs verify classic dist/threadtail-*.zip
           (cd dist && sha256sum --check -- *.sha256)
           unzip -q dist/*.zip -d "$RUNNER_TEMP/threadtail"
           node dev/continuity.mjs "$RUNNER_TEMP/threadtail"
-      - name: Check recall timing and unwanted reminders
+      - name: Check recall timing and unwanted reminders in classic mode
         run: node dev/eval.mjs "$RUNNER_TEMP/threadtail" --check
+      - name: Check a project of mixed subjects in classic mode
+        run: node dev/eval.mjs "$RUNNER_TEMP/threadtail" --quality
+
+  # The check above never starts the optional engine. This one builds it, asks it for real scores and
+  # fails when a question that needs it is answered without it.
+  enhanced:
+    name: Check recall with the real engine
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Fetch the pinned engine inputs
+        run: bash dev/fetch-engine-inputs.sh "$RUNNER_TEMP/engine-inputs"
+      - name: Build the engine and package it
+        env:
+          ORT_SHA: b354afce3333f2859c7e8706d84b6c552beac39233bcd3141ce7ab77b4cabb5d
+          TOK_SHA: 51b7eabb104f46c1c50b486520555715457ae833d5aee9ff6ae853d1130506ff
+        run: |
+          set -euo pipefail
+          wheels="$RUNNER_TEMP/wheels"
+          python -m pip download --no-deps --only-binary=:all: -d "$wheels" onnxruntime==1.24.3 tokenizers==0.21.4
+          echo "$ORT_SHA  $(ls "$wheels"/onnxruntime-1.24.3-*.whl)" | sha256sum -c -
+          echo "$TOK_SHA  $(ls "$wheels"/tokenizers-0.21.4-*.whl)" | sha256sum -c -
+          python -m pip install --no-cache-dir --no-deps "$wheels"/*.whl
+          python -m pip install --no-cache-dir numpy flatbuffers packaging protobuf sympy coloredlogs
+          python dev/build-engine.py "$RUNNER_TEMP/engine-inputs" "$RUNNER_TEMP/threadtail-rank.tar.gz"
+          node dev/package-engine.mjs --local "$RUNNER_TEMP/threadtail-rank.tar.gz" "$RUNNER_TEMP/threadtail-native"
+      - name: Compare with the enhanced baseline
+        run: node dev/eval.mjs "$RUNNER_TEMP/threadtail-native" --enhanced --check
+      # Absolute rules with real scores: no summary for another matter, a cold engine still answers the first
+      # message of a new chat, and the scores recorded for the unit tests are still true.
+      - name: Check mixed subjects and new chats with a cold engine
+        run: node dev/eval.mjs "$RUNNER_TEMP/threadtail-native" --enhanced --quality

@@ -25,6 +25,7 @@ ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / 'native'
 VERSION = '1.24.3'
 MAC_BUNDLE = 'ThreadTailRank.app'
+PACKAGE_VERSION = (NATIVE / 'VERSION').read_text(encoding='utf-8').strip()
 MAC_MIN_VERSION = '14.0'
 WIN_CRT_DLLS = ('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
 
@@ -130,7 +131,7 @@ def check_worker(exe: Path):
     got = [json.loads(line) for line in got_raw]
     if got[0] != {'ready': True} or got[1]['id'] != 1 or not (got[1]['scores'][1] > got[1]['scores'][0]):
         raise ValueError(f'Unexpected worker reply: {got[:2]}')
-    if got[2] is not None or got[3] != {'id': 2, 'scores': got[1]['scores']}:
+    if got[2] is not None or got[3] != {'id': 2, 'scores': got[1]['scores'], 'cached': 2}:
         raise ValueError(f'Unexpected worker recovery/cache reply: {got[2:]}')
 
     proc = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -154,6 +155,19 @@ def check_worker(exe: Path):
         if idx == 2:
             assert resp['scores'] == r1['scores'], 'Cache parity mismatch'
         warm_ms.append((time.perf_counter() - ts) * 1000)
+
+    # Dropping a text is confirmed with what is left. The others keep their vectors, and it can come back.
+    def ask(request):
+        proc.stdin.write((json.dumps(request, ensure_ascii=False) + '\n').encode('utf-8'))
+        proc.stdin.flush()
+        return json.loads(proc.stdout.readline().decode('utf-8'))
+
+    assert ask({'id': 90, 'forget': [docs[0], docs[29]]}) == {'id': 90, 'forgot': 2, 'cached': 28}
+    assert ask({'id': 91, 'forget': [docs[0]]}) == {'id': 91, 'forgot': 0, 'cached': 28}
+    assert ask({'id': 92, 'forget': []}) == {'id': 92, 'forgot': 0, 'cached': 28}
+    for bad in ('text', [1], [''], ['x' * 2049], [docs[1]] * 257):
+        assert ask({'id': 93, 'forget': bad}) is None
+    assert ask({'id': 94, 'q': queries[0], 'docs': docs}) == {'id': 94, 'scores': r1['scores'], 'cached': 30}
 
     proc.stdin.close()
     proc.wait(timeout=10)
@@ -234,8 +248,8 @@ def build_macos(inputs: Path, stage: Path, work: Path, tok: Tokenizer):
         'CFBundleInfoDictionaryVersion': '6.0',
         'CFBundleName': 'ThreadTailRank',
         'CFBundlePackageType': 'APPL',
-        'CFBundleShortVersionString': '2.0.0',
-        'CFBundleVersion': '2.0.0',
+        'CFBundleShortVersionString': PACKAGE_VERSION,
+        'CFBundleVersion': PACKAGE_VERSION,
         'LSMinimumSystemVersion': MAC_MIN_VERSION,
         'LSUIElement': True,
     }

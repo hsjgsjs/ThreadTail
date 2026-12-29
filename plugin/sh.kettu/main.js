@@ -20,6 +20,9 @@ const FILL = 5
 const BESIDE = 2
 const TITLE_CHARS = 40
 const SUMMARY_CHARS = 70
+/** Max characters of a single matching summary clause shown when a faint match came from the summary
+ * rather than a drifted title. */
+const CUE_CHARS = 36
 const WORDS_CHARS = 240
 const AGENT_CHARS = 32
 /** In-memory local terms for recent unsummarized chats: never stored or attached. */
@@ -67,7 +70,8 @@ const RARE = 0.1
  * @typedef {object} State
  * @property {Record<string, Note>} notes
  * @property {string[]} seen Sessions whose first message has passed, the latest last.
- * @property {[string, string][]} links Recent receiving chat and suggested chat ID pairs.
+ * @property {[string, string, 'weak'?][]} links Recent receiving chat and suggested chat ID pairs. A pair marked
+ *   weak was only an unrequested title guess on the first message, which one explicit back-reference may confirm.
  * @property {string[]} muted Chats that declined automatic recall. An explicit request can still look up history.
  * @property {string[]} excluded Opaque ids of sessions explicitly excluded from this plugin.
  * @property {string[]} forgotten Sessions the user removed from the list.
@@ -76,6 +80,7 @@ const RARE = 0.1
  * @property {string[]} filled The ticked projects whose earlier sessions were taken in.
  * @property {string} trouble Why the last summary failed; empty when it did not.
  * @property {'on' | 'off'} [localMode] User's choice on the home page for the optional local semantic engine.
+ * @property {boolean} [noEngine] The last try to start that engine found none for this computer.
  */
 
 /** Stands for the sessions that belong to no project. */
@@ -88,7 +93,7 @@ let previous = new WeakMap()
  * @type {Map<string, { project: string, first: string[], later: string[], at: number }>} */
 const localCues = new Map()
 /** Optional native semantic hooks supplied only when native/ranking.js is bundled.
- * @type {null | ((query: string, rawInput: string, notes: Note[], chosen: Note[], weak: boolean, max: number, started: number, live: () => boolean, state: State) => Promise<{ chosen: Note[], weak: boolean } | null>)} */
+ * @type {null | ((query: string, rawInput: string, notes: Note[], chosen: Note[], weak: boolean, literal: Set<string>, max: number, started: number, live: () => boolean, state: State) => Promise<{ chosen: Note[], weak: boolean } | null>)} */
 let refineLocal = null
 /** @type {null | ((state: State, zh: boolean) => Promise<import('../../vendor/plugin-api/index.d.ts').PageBlock[]>)} */
 let localModeBlocks = null
@@ -96,17 +101,13 @@ let localModeBlocks = null
 let handleLocalModeAction = null
 /** @type {null | (() => Promise<void>)} */
 let stopLocal = null
-/** Hints first attached only as an unrequested weak title guess; one explicit back-reference can confirm them.
- * @type {Set<string>} */
-const weakHints = new Set()
-/** @param {string} to @param {string} from */
-const weakKey = (to, from) => `${to}\0${from}`
-/** @param {string} id */
-function dropWeakHints(id) {
-  for (const key of weakHints) {
-    if (key.startsWith(id + '\0') || key.endsWith('\0' + id)) weakHints.delete(key)
-  }
+/** Ends the optional worker process, and with it every note text and vector it still has in memory. */
+function wipeLocal() {
+  if (stopLocal) void stopLocal()
 }
+/** Has the worker drop only what it holds of notes that are gone. It ends as above if it cannot confirm that.
+ * @type {null | ((state: State) => void)} */
+let trimLocal = null
 /** @param {{ projectKey: string | null }} session */
 const keyOf = ({ projectKey }) => projectKey ?? NO_PROJECT
 
@@ -146,10 +147,6 @@ async function save() {
     const removed = new Set([...state.forgotten, ...state.excluded])
     state.muted = state.muted.filter(id => !removed.has(id)).slice(-500)
     state.links = state.links.filter(([to, from]) => !removed.has(to) && !removed.has(from) && !!state.notes[from])
-  }
-  if (weakHints.size) {
-    const activeLinks = new Set(state.links.map(([to, from]) => weakKey(to, from)))
-    for (const key of weakHints) if (!activeLinks.has(key)) weakHints.delete(key)
   }
   await kettu.call('storage.set', 'state', state)
 }
@@ -210,7 +207,51 @@ const COOKIE_PAIR = /[!#$%&'*+.^_|\w~-]+[ \t]*=[ \t]*(?:"[^"\r\n]*"|'[^'\r\n]*'|
 const COOKIE = new RegExp(/\b(?:set-)?cookie["']?[ \t]*[:=][ \t]*["']?/.source + COOKIE_PAIR +
   '(?:[ \\t]*;[ \\t]*(?:' + COOKIE_PAIR + '|(?:httponly|secure|partitioned)\\b))*', 'gi')
 
-/** What is taken out of every text before it is kept or sent to a model. It cannot know them all. */
+/** @param {string} text */
+const mixed = (text) => text.length >= 16 && /\d/.test(text) && /[a-z]/i.test(text)
+
+const DATED = /(?<!\d)(?:19|20)\d\d([-/._]?)(?:0[1-9]|1[0-2])(?:\1(?:0[1-9]|[12]\d|3[01])(?:[-_T]?(?:[01]\d|2[0-3])[0-5]\d(?:[0-5]\d)?)?)?(?!\d)/g
+const VERSIONED = /(?<![a-z0-9])v?\d{1,4}(?:\.\d{1,4}){1,3}(?![a-z0-9])/gi
+/** Lower case, upper case or camel case, with one number at most: index, README, UserCard2, Base64Encoder. */
+const WORDLIKE = /^(?:[a-z]+|[A-Z]+|[a-z]*(?:[A-Z][a-z]+|[A-Z]{2,5}(?=[A-Z][a-z]|\d|$))+)(\d{0,4})(?:[a-z]{3,}|(?:[A-Z][a-z]{2,})+)?$/
+/** Short parts that cannot be pronounced, or are too short to tell, but are common in names and paths. */
+const SHORT_PARTS = new Set(
+  ('js ts md py sh go rs rb cc db id ui ux io os ci cd ip no of to in on by as is or at an up my we it be do en zh cn ' +
+    'src css scss html xml sql cmd ctx cfg txt png jpg jpeg gif svg pdf csv tsv tsx jsx mjs cjs mts cts json yml toml lock ' +
+    'http https www npm pnpm git tmp pkg dll exe zip tar gz std fmt sdk rpc grpc tcp udp dns ssh ssl tls llm gpt mcp').split(' '),
+)
+
+/**
+ * Whether someone could have written this value as a name: a path, a domain, a file or a dotted key. That has
+ * to show, since a random string can fall into short parts that look harmless one by one. Two thirds of it
+ * must be words, beside dates and versions. Padding, a long number or a long odd part speak against it.
+ * @param {string} value
+ */
+function readable(value) {
+  if (/\+|=$/.test(value)) return false
+  const rest = value.replace(DATED, ' ').replace(VERSIONED, ' ')
+  if (/\d{7}/.test(rest)) return false
+  let all = 0, said = 0, plain = 0, coded = 0
+  for (const part of rest.split(/[\s/._~=-]+/)) {
+    all += part.length
+    const digits = WORDLIKE.exec(part)?.[1]
+    const word = part.replace(/\d+/g, '')
+    const spoken = digits !== undefined && (SHORT_PARTS.has(word.toLowerCase()) ||
+      (word.length > 2 && /[aeiouy]/i.test(word) && !/[^aeiouy]{5}/i.test(word)))
+    if (spoken) {
+      said += word.length
+      if (digits.length < 2) plain++
+    } else if (part.length >= 10) return false
+    if (/[a-z]/i.test(part) && /\d\d/.test(part)) coded++
+  }
+  if (!all) return true
+  // Codes such as ab12/cd34 read like a word with a number. A name has a plain word beside them.
+  return plain > 0 && coded < 3 && /[a-z]/.test(rest) && said * 3 >= all * 2
+}
+
+/** What is taken out of every text before it is kept or sent to a model. It cannot know them all. A shape
+ * with a check beside it only hides what passes that check.
+ * @type {(RegExp | [RegExp, (value: string) => boolean])[]} */
 const PRIVATE = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[^]*?(-----END [A-Z ]*PRIVATE KEY-----|$)/g,
   /\b(?:sk|pk|rk)[-_][\w-]{16,}/gi,
@@ -228,28 +269,34 @@ const PRIVATE = [
   /\bBearer\s+[\w.~+/-]{16,}=*/gi,
   /(?<=:\/\/[^\s/:@]*:)[^\s/@]+(?=@)/g,
   /(?=[\w!#$%&*+./=?@^~-])(?<=(password|passwd|pwd|secret|token|api[ \t_-]?key|密码|口令|密钥|令牌)["'`]?\s*(is|[:=：是为])\s*["'`]?)[\w!#$%&*+./=?@^~-]{6,}/gi,
-  // A lone "key" is an ordinary word, so its value has to look generated: 16 signs or more with
-  // a letter and a digit. Spaces are bounded to keep long blank runs cheap.
-  /(?<=(?:(?<![a-z0-9])|access|secret|app|auth|private)key["'`]?\s{0,3}(?:[:=：是为]|is\b)\s{0,3}["'`]?)(?=[\w+~-]*\d)(?=[\w+~-]*[a-z])[\w+~-]{16,}[\w+/=.~-]*/gi,
+  // A lone "key" is an ordinary word, so its value needs 16 signs or more with a digit, and stays if it reads
+  // like a name. The value is looked at first here too, so any number of blanks before it stays cheap.
+  [/(?=[\w+/.~-])(?<=(?:(?<![a-z0-9])|access|secret|app|auth|private)key["'`“”‘’]?\s*(?:[:=：是为]|is\b)\s*["'`“‘]?)[\w+/=.~-]{16,}/gi,
+    (/** @type {string} */ value) => mixed(/^[\w+~-]*/.exec(value)?.[0] ?? '') || (/\d/.test(value) && !readable(value))],
   // With only a space between, a hyphenated name is more likely than a value.
-  /(?<=(?:(?<![a-z0-9])key|密码|口令|密钥|令牌)[ \t]{1,3}["'`]?)(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{16,}[\w+/=.~-]*/gi,
+  [/(?=[a-z0-9])(?<=(?:(?<![a-z0-9])key|密码|口令|密钥|令牌)\s+["'`“‘]?)[\w+/=.~-]{16,}/gi,
+    (/** @type {string} */ value) => mixed(/^[a-z0-9]*/i.exec(value)?.[0] ?? '') || (/\d/.test(value) && !readable(value))],
   /(?<![\w.+-])[\w.+-]+@[\w-]+(\.[\w-]+)*\.[a-z]{2,}\b/gi,
   /(?<!\d)(1[3-9]\d{9}|\d{17}[\dXx])(?!\d)/g,
 ]
 /** @param {string} text */
-const hide = (text) => PRIVATE.reduce((left, shape) => left.replace(shape, '***'), text)
+const hide = (text) => PRIVATE.reduce((left, shape) => shape instanceof RegExp
+  ? left.replace(shape, '***')
+  : left.replace(shape[0], (value) => shape[1](value) ? '***' : value), text)
 
 /**
  * A title or a sentence as it is kept: one short line, without what is private, and without the
- * signs an agent could take for markup of its own.
+ * signs an agent could take for markup of its own. Removing those can bring a label next to its value, so
+ * the result is checked again, and only then cut: a part of a secret no longer looks like one.
  * @param {string} text @param {number} max
  */
-const tidy = (text, max) => cut(hide(text).replace(/[<>`「」\[\]]/g, ' '), max)
+const tidy = (text, max) => cut(hide(hide(text).replace(/[<>`「」\[\]]/g, ' ')), max)
 
 // Forgetting ---------------------------------------------------------------------------------------
 
-/** Drops what is too old or too much: by age, then by project, then over all. */
-async function prune() {
+/** Drops what is too old or too much: by age, then by project, then over all.
+ * @param {boolean} [added] Whether a new chat was just noted, which may push out the oldest one. */
+async function prune(added = false) {
   const state = await load()
   const [days, perProject] = await Promise.all([number('keepDays', 14), number('keepCount', 30)])
   const oldest = Date.now() - days * DAY
@@ -258,17 +305,31 @@ async function prune() {
   /** @type {Record<string, Note>} */
   const kept = {}
   let total = 0
+  let over = 0
   for (const note of Object.values(state.notes).sort((a, b) => b.at - a.at)) {
     const count = counts.get(note.project) ?? 0
     if (!(note.project in state.projects) || state.excluded.includes(note.id)) continue
-    if (note.at < oldest || count >= perProject || total >= KEEP_TOTAL) continue
+    if (note.at < oldest) continue
+    if (count >= perProject || total >= KEEP_TOTAL) {
+      over++
+      continue
+    }
     counts.set(note.project, count + 1)
     total += 1
     kept[note.id] = note
   }
-  const removed = total !== Object.keys(state.notes).length
-  if (removed) state.links = state.links.filter(([to]) => !state.notes[to] || !!kept[to])
+  const gone = Object.keys(state.notes).length - total
+  const removed = gone > 0
+  if (removed) {
+    state.links = state.links.filter(([to]) => !state.notes[to] || !!kept[to])
+    for (const id of Object.keys(state.notes)) if (!kept[id]) localCues.delete(id)
+  }
   state.notes = kept
+  // One in, one out is the daily course of a full project. Anything else ends the worker for good.
+  if (removed) {
+    if (added && gone === 1 && over === 1 && trimLocal) trimLocal(state)
+    else wipeLocal()
+  }
   state.seen = state.seen.slice(-500)
   state.forgotten = state.forgotten.slice(-500)
   const cueCutoff = Date.now() - LOCAL_CUE_AGE
@@ -302,6 +363,18 @@ const SKIP = {
 }
 /** @typedef {{ reason: keyof typeof SKIP, sent: boolean, written: boolean }} Attempt */
 
+/** Drops a note whose session is gone or belongs elsewhere now, from memory too.
+ * @param {State} state @param {Note} note */
+function discard(state, note) {
+  delete state.notes[note.id]
+  previous.delete(note)
+  vectors.delete(note)
+  localCues.delete(note.id)
+  // Outstanding confirmations may still hold this object until the next refresh.
+  note.title = note.summary = note.words = ''
+  wipeLocal()
+}
+
 /** Fail closed for this request, but do not discard notes on a temporary error.
  * @param {State} state @param {Note} note @param {Attempt} [attempt] */
 async function verify(state, note, attempt) {
@@ -310,8 +383,7 @@ async function verify(state, note, attempt) {
     const session = await kettu.call('sessions.get', note.id)
     if (!current(state, note)) return false
     if (session.origin !== 'user' || keyOf(session) !== note.project) {
-      delete state.notes[note.id]
-      localCues.delete(note.id)
+      discard(state, note)
       return false
     }
     if (TEMPORARY.test(session.title ?? '')) {
@@ -331,15 +403,9 @@ async function verify(state, note, attempt) {
     const gone = message === `No session ${note.id}`
     if (attempt) attempt.reason = gone ? 'gone' : 'unreadable'
     if (gone && current(state, note)) {
-      delete state.notes[note.id]
       state.links = state.links.filter(([to]) => to !== note.id)
       state.muted = state.muted.filter(id => id !== note.id)
-      previous.delete(note)
-      vectors.delete(note)
-      localCues.delete(note.id)
-      dropWeakHints(note.id)
-      // Outstanding confirmations may still hold this object until the next refresh.
-      note.title = note.summary = note.words = ''
+      discard(state, note)
     }
     return false
   }
@@ -439,6 +505,109 @@ const PLAIN_PAIRS = new Set(
   ).split(' '),
 )
 
+// What is asked and what it is asked about ---------------------------------------------------------
+//
+// "台风改道有啥影响吗" is about a typhoon. An old chat "道路施工的影响" shares no more with it than the kind
+// of question. Such nouns, and general actions such as "选购", need an "of what" and are no subject of their
+// own. A list of them can never be complete, so `dissect` also tells them by their place in the question,
+// after "有什么" or "会造成哪些".
+const ASKED_NOUNS = '影响 原因 后果 结果 效果 作用 用处 好处 坏处 优点 缺点 优势 劣势 优缺 风险 意义 价值 意思 变化 进展 ' +
+  '特点 特征 差别 差异 不同 关系 规则 规定 流程 步骤 要点 要求 条件 标准 方法 办法 技巧 计划 前景 趋势'
+const ASKED_ACTIONS = '计算 选购 购买 选择 安装 设置 调整 提升 提高 整理 对比 准备 申请 查询 评估 规划 制作 解决 了解'
+const ASPECT_LIST = ASKED_NOUNS + ' ' + ASKED_ACTIONS
+const ASPECTS = new Set(ASPECT_LIST.split(' '))
+/** Names of a kind of thing, not of one thing. A note without "PDF" may well be what is meant. */
+const COMMON_NAMES = new Set('wifi wi-fi pdf ip gps usb cpu gpu pc tv ppt url api web ui ai vip id ok'.split(' '))
+/** Time and amount say when or how much, and turn up in chats about anything. */
+const CIRCUMSTANCES = new Set(
+  '小时 分钟 半天 周末 每天 每周 每月 今天 明天 昨天 今年 明年 去年 早上 上午 中午 下午 晚上 一半 一次 两次 几次 几天 同时'.split(' '),
+)
+const ASPECT = ASPECT_LIST.replaceAll(' ', '|')
+/** Such a noun at the end of a title. In "番茄不结果" it is a verb. Keep "计划", which is often part of a concrete title. */
+const TITLE_ASPECT = new RegExp('(?<=[^不没无])(?:' + ASPECT_LIST.replace(' 计划', '').replaceAll(' ', '|') + ')$')
+const CLAUSE_END = '[吗呢啊呀吧嘛么了]*(?=$|[^\\u3400-\\u9fff])'
+/** "(会)有什么影响", "造成了哪些不良后果": the noun at the end is what is asked. */
+const ASKED_NOUN = new RegExp('(?:会|能|可能|到底|究竟|都|还|又)*(?:有|是|造成|产生|带来|引起|出现|起)[了过到着]?' +
+  '(?:什么样|什么|啥|哪些|多大|多少|没有|何)的?([\\u3400-\\u9fff]{2,4}?)(?:(?:引起|造成|导致)的?)?' + CLAUSE_END, 'g')
+/** "…的影响大吗", "…的规则是什么", "…有影响吗": one of the known nouns closes the question. */
+const ASKED_LAST = new RegExp('(?:会|能|可能|到底|究竟)*(?:有|没有?)?的?(?:' + ASPECT + ')+(?:到底|究竟|一般|大概|范围|程度)*' +
+  '(?:是什么|是啥|有哪些|有多大|有多少|是多少|多少|大不大|多大|怎么样|怎样|如何|很?严重|很?明显|很?大|难)?' +
+  '(?:(?:讲|说|介绍|解释|列)[讲说]?一?下?)?' + CLAUSE_END, 'g')
+/** "…结果几号公布", "…流程公布了没有": the noun with a question about it up to the end of the clause. */
+const ASKED_ABOUT = new RegExp('(?<![不没])的?(?:' + ASKED_NOUNS.replaceAll(' ', '|') + ')(?:[会能要还都又就才在]*' +
+  '(?:什么时候|何时|几时|几号|几点|哪天|哪|多久|怎么|为什么|为何|是谁|谁|会不会|能不能|是不是|有没有|还没|还不|不)[\\u3400-\\u9fff]{0,6}|' +
+  '[\\u3400-\\u9fff]{1,3}了(?:没有?|吗))' + CLAUSE_END, 'g')
+/** One of these characters beside such a noun, as in "影响大", does not make a phrase of it. */
+const ASPECT_AFFIX = new RegExp('^[不没无有最]?(?:' + ASPECT + ')[大小多少高低好坏难快慢严明]?$')
+
+/**
+ * Splits a question into its subject and what is asked about it. `subject` is the text without the
+ * asking part, which `parted` tells, or all of it if nothing else is left. `aside` are the nouns that are
+ * no evidence of the same subject. `names` are Latin names, and `size` counts the Chinese characters that
+ * say something about the subject. It is 0 for "计划进展如何", which has none.
+ * @param {string} text
+ */
+function dissect(text) {
+  const plain = text.normalize('NFKC')
+  /** @type {Set<string>} */
+  const aside = new Set()
+  const rest = plain.replace(ASKED_NOUN, (_, noun) => {
+    aside.add(noun.slice(-2))
+    return ' ' + noun.slice(0, -2)
+  }).replace(ASKED_LAST, ' ').replace(/[^\S\n]+/g, ' ').trim()
+  /** @type {Set<string>} */
+  const names = new Set()
+  // A longer token is an address or a hash.
+  for (const t of terms(rest)) if (t && t.length <= 40 && /[a-z]/.test(t) && !COMMON_NAMES.has(t)) names.add(t)
+  const size = tellingChars(rest).size
+  // "有哪些接口": nothing else is said, so the noun is the subject, unless it never is one.
+  const bare = !names.size && size < 1
+  if (bare) aside.clear()
+  for (let i = 0; i + 1 < plain.length; i++) if (ASPECTS.has(plain.slice(i, i + 2))) aside.add(plain.slice(i, i + 2))
+  const parted = !bare && rest !== plain.replace(/[^\S\n]+/g, ' ').trim()
+  return { subject: bare ? plain : rest, parted, aside, names, size: bare ? tellingChars(plain).size : size }
+}
+/** @typedef {ReturnType<typeof dissect>} Question */
+
+/** What of a question is compared by meaning: without the asking part, which alone is close to every chat
+ * that weighed effects or looked for a cause. Only ever shorter than what it is given.
+ * @param {string} text */
+function comparedPart(text) {
+  const about = text.length <= 100 ? dissect(text) : null
+  return about?.parted ? about.subject : text
+}
+
+/** The Chinese characters of a text that say something, without particles and everyday words.
+ * @param {string} text */
+function tellingChars(text) {
+  /** @type {Set<string>} */
+  const found = new Set()
+  for (let i = 0; i < text.length; i++) {
+    const pair = text.slice(i, i + 2)
+    if (PLAIN_PAIRS.has(pair) || ASPECTS.has(pair)) i++
+    else if (text[i] >= '\u3400' && text[i] <= '\u9fff' && !HAN_SKIP.has(text[i]) && text[i] !== '啥') found.add(text[i])
+  }
+  return found
+}
+
+/** Pairs that only arise where two words of the question meet, such as "版更" in "新版更新". Each comes with
+ * the neighbouring words that lay claim to its characters, and with the text that would prove it a word.
+ * @typedef {{ word: string, whole: string } | null} Neighbour
+ * @param {string} text @returns {Map<string, { before: Neighbour, after: Neighbour }[]>} */
+function seams(text) {
+  /** @type {Map<string, { before: Neighbour, after: Neighbour }[]>} */
+  const found = new Map()
+  for (const [part] of text.normalize('NFKC').matchAll(/[\u3400-\u9fff]+/g)) {
+    for (let i = 0; i + 1 < part.length; i++) {
+      const pair = part.slice(i, i + 2)
+      const before = i > 0 ? { word: part.slice(i - 1, i + 1), whole: part.slice(i - 1, i + 2) } : null
+      const after = i + 2 < part.length ? { word: part.slice(i + 1, i + 3), whole: part.slice(i, i + 3) } : null
+      found.set(pair, [...(found.get(pair) ?? []), { before, after }])
+    }
+  }
+  return found
+}
+
 /**
  * What a text is about, in the order it is said: words, and Chinese as pairs of characters. `null`
  * stands where the text breaks off or says nothing, so pairs on both sides of it are not one word.
@@ -504,34 +673,107 @@ function containsName(text, name) {
   return extra.has(name) || variants(name).some(t => exact.has(t) || extra.has(t))
 }
 
+/** Whether a note says nothing of the names a short question is about. "XYZ 有新版吗" cannot mean a chat
+ * without XYZ, whatever else they share. Next to more Chinese than `most` a name may be a mere detail.
+ * @param {Question | null} question @param {Note} note @param {number} most */
+function lacksNames(question, note, most) {
+  if (!question?.names.size || question.size > most) return false
+  const text = [note.title, note.summary, note.words].join('\n')
+  const joined = text.normalize('NFKC').toLowerCase().replace(/[\s_.-]+/g, '')
+  return ![...question.names].some(name => containsName(text, name) || (name.length >= 4 && joined.includes(name.replace(/[_.-]+/g, ''))))
+}
+
+/** Leaves of a run of shared characters what says something about the subject of the question. Nothing is
+ * left of the noun that only tells what is asked, unless the title names the whole subject, nor of a scrap
+ * where two words meet. Such a scrap also ends a longer run: "桌面版更" of "桌面版更新" and "桌面版更重".
+ * @param {string} text @param {Question | null} question @param {Map<string, number>} spread
+ * @returns {(title: string, source: string) => (run: string) => string} */
+function proofOf(text, question, spread) {
+  if (!question) return () => run => run
+  const { aside, names, subject } = question
+  const cuts = seams(text)
+  const telling = [...tellingChars(subject)]
+  /** @param {string} word */
+  const everyday = (word) => PLAIN_PAIRS.has(word) || ASPECTS.has(word) || VAGUE.has(word) || CIRCUMSTANCES.has(word)
+  /** @param {string} word @param {string} run */
+  const isWord = (word, run) => everyday(word) || (spread.get(word) ?? 0) > (spread.get(run) ?? 0)
+  return (title, source) => {
+    const covered = telling.length + names.size > 0 && telling.every(c => title.includes(c)) && [...names].every(n => containsName(title, n))
+    /** Whether a neighbour on this side owns a character of the pair, wherever the question has it.
+     * @param {string} pair @param {'before' | 'after'} side */
+    const torn = (pair, side) => !!cuts.get(pair)?.every(({ [side]: next }) => next && isWord(next.word, pair) && !source.includes(next.whole)) ||
+      tornInNote(pair, side)
+    /** The same in the note, where "工体" of "员工体检" meets a word that the note itself repeats.
+     * @param {string} pair @param {'before' | 'after'} side */
+    const tornInNote = (pair, side) => {
+      const times = source.split(pair).length - 1
+      for (let i = source.indexOf(pair); i >= 0; i = source.indexOf(pair, i + 1)) {
+        const word = side === 'before' ? source.slice(i - 1, i + 1) : source.slice(i + 1, i + 3)
+        const whole = side === 'before' ? source.slice(i - 1, i + 2) : source.slice(i, i + 3)
+        if (!/^[\u3400-\u9fff]{2}$/.test(word) || JOINERS.test(word) || text.includes(whole)) return false
+        if (!everyday(word) && source.split(word).length - 1 <= times) return false
+      }
+      return times > 0
+    }
+    return (run) => {
+      let left = run
+      while (left.length >= 2 && torn(left.slice(-2), 'after')) left = left.slice(0, -1)
+      while (left.length >= 2 && torn(left.slice(0, 2), 'before')) left = left.slice(1)
+      return left.length < 2 || (!covered && (aside.has(left) || ASPECT_AFFIX.test(left))) ? '' : left
+    }
+  }
+}
+
 /**
  * What a text shares with a set of terms: how many separate things, and whether one of them is rare.
  * A word is one thing, however often it comes; Chinese characters in a row are one, or two when they
- * are four or more.
+ * are four or more. `proof` cuts a run down to what counts.
  * @param {string} source
  * @param {Map<string, string>} owners
  * @param {(string | null)[]} wanted @param {Set<string | null>} has @param {(term: string) => boolean} rare
+ * @param {(run: string) => string} proof
  */
-function shared(source, wanted, has, rare, owners) {
+function shared(source, wanted, has, rare, owners, proof) {
   /** @type {Map<string, number>} */
   const things = new Map()
+  /** @type {Set<string>} */
+  const kept = new Set()
+  // The characters of all that was shared and did not count.
+  let refused = ''
+  /** @type {string[]} */
+  let pairs = []
   let run = ''
   let telling = false
   for (const term of [...wanted, null]) {
     const hit = term !== null && has.has(term)
-    if (hit) telling ||= rare(term)
     if (hit && !/^[a-z0-9]/.test(term)) {
       run = run === '' ? term : run + term.slice(1)
+      pairs.push(term)
       continue
     }
-    if (run !== '') things.set(run, run.length >= 4 && source.includes(run) ? 2 : 1)
+    if (run !== '' && (run = proof(run)) !== '') {
+      things.set(run, run.length >= 4 && source.includes(run) ? 2 : 1)
+      for (const pair of pairs) {
+        if (!run.includes(pair)) continue
+        telling ||= rare(pair)
+        kept.add(pair)
+      }
+    }
+    for (const pair of pairs) if (!kept.has(pair)) refused += pair
     run = ''
-    if (hit) things.set(owners.get(term) ?? term, 1)
+    pairs = []
+    if (hit) {
+      things.set(owners.get(term) ?? term, 1)
+      telling ||= rare(term)
+      kept.add(term)
+    }
   }
   const pairsOnly = things.size === 2 && [...things.keys()].every(t => /^[\u3400-\u9fff]{2}$/.test(t))
+  // Two short scraps, such as "每小时" and "一次", turn up in texts about anything.
+  const loose = things.size <= 2 && [...things.keys()].every(t => /^[\u3400-\u9fff]{2,3}$/.test(t))
   const count = [...things.values()].reduce((sum, points) => sum + points, 0)
   const subject = count === 2 && things.size <= 2 ? [...things.keys()].join('') : ''
-  return { count, telling, pairsOnly, subject }
+  return { count, telling, pairsOnly, loose, subject, kept, refused }
 }
 
 /**
@@ -540,9 +782,11 @@ function shared(source, wanted, has, rare, owners) {
  * sessions have, such as the project's name, tells none of them apart and counts for nothing.
  * `firm` is false when the `sure` ones rest on generated keywords or two stray pairs alone. They
  * are worth an ID then, but not a summary or a claim. A `casual` long question leaves them out.
+ * Without a `question`, someone asks for old chats and every shared word counts.
  * @param {string} text @param {Note[]} notes @param {boolean} filterVague @param {boolean} casual @param {boolean} [follow]
+ * @param {Question | null} [question]
  */
-function related(text, notes, filterVague, casual, follow = false) {
+function related(text, notes, filterVague, casual, follow = false, question = null) {
   const known = notes.map((note) => {
     const source = [note.title, note.summary, note.words ?? ''].join('\n').normalize('NFKC').toLowerCase()
     const title = new Set(terms(note.title))
@@ -555,8 +799,10 @@ function related(text, notes, filterVague, casual, follow = false) {
   /** @type {Map<string, number>} */
   const spread = new Map()
   for (const { all } of known) for (const term of all) if (term) spread.set(term, (spread.get(term) ?? 0) + 1)
+  // "game7 的 arc 版" is about two names at once, and each may have a second chat.
+  const twoNames = !!question && question.names.size >= 2 && question.size <= 4
   const rare = (/** @type {string} */ term) =>
-    (!filterVague || !VAGUE.has(term)) && (spread.get(term) ?? 0) <= Math.max(1, known.length * RARE)
+    (!filterVague || !VAGUE.has(term)) && (spread.get(term) ?? 0) <= Math.max(twoNames && question?.names.has(term) ? 2 : 1, known.length * RARE)
   const frequent = (/** @type {string} */ term) => known.length >= 8 && (spread.get(term) ?? 0) > known.length * 0.6
   const wanted = terms(text).map((term) => {
     if (!term) return null
@@ -570,18 +816,29 @@ function related(text, notes, filterVague, casual, follow = false) {
   // Keep exact weak-hit tokens so the semantic pass can test the rest of the question.
   /** @type {Map<Note, string[]>} */
   const matches = new Map()
+  /** Characters by note id that were refused as evidence. Likeness may not rest on them either.
+   * @type {Map<string, string>} */
+  const spent = new Map()
   const firmOnly = casual && query.length >= LONG_TERMS
+  const proofFor = proofOf(text, question, spread)
+  const onlyWhen = (/** @type {Set<string>} */ kept) => !!question && !filterVague && kept.size > 0 && onlyCircumstances([...kept])
   const found = known
     .map(({ note, source, title, summary, all, owners }) => {
-      const { count, telling, pairsOnly, subject } = shared(source, wanted, all, rare, owners)
+      const proof = proofFor(note.title, source)
+      const { count, telling, pairsOnly, subject, kept, refused } = shared(source, wanted, all, rare, owners, proof)
+      if (refused) spent.set(note.id, refused)
+      const elsewhere = lacksNames(question, note, 4)
       const visible = new Set([...title, ...summary])
       for (const [alias, owner] of owners) if (visible.has(owner)) visible.add(alias)
       // Keywords are never shown, so they cannot carry a match alone. Neither can two separate
       // Chinese pairs outside the title, or a lone title pair in a long casual question.
-      const titleCount = shared(source, wanted, title, rare, owners).count
-      const firm = count >= bar && ((titleCount > 0 && !(firmOnly && pairsOnly && titleCount < 2)) ||
-        (!pairsOnly && shared(source, wanted, visible, rare, owners).count >= bar))
-      let strong = firmOnly ? firm : count >= bar
+      const titleCount = shared(source, wanted, title, rare, owners, proof).count
+      const seen = shared(source, wanted, visible, rare, owners, proof)
+      const backed = count >= bar && ((titleCount > 0 && !(firmOnly && pairsOnly && titleCount < 2)) ||
+        (!pairsOnly && seen.count >= bar))
+      // Two short scraps of the summary, without the title, are worth a pointer but no claim.
+      const firm = backed && (titleCount > 0 || !seen.loose) && !elsewhere
+      let strong = firmOnly ? backed : count >= bar
       // A shared subject can also refer to different tasks. Keep the ID in either case, except
       // when a generic/mid-chat question hits only the broad topic of a narrower problem title.
       const unbacked = strong && filterVague && subject !== '' && !backsSubject(text, subject, note)
@@ -591,7 +848,7 @@ function related(text, notes, filterVague, casual, follow = false) {
       let score = count
       const counted = new Set()
       for (const term of query) {
-        if (!all.has(term)) continue
+        if (!kept.has(term)) continue
         const df = spread.get(term) ?? 0
         const owner = owners.get(term) ?? term
         if (counted.has(owner)) continue
@@ -599,14 +856,16 @@ function related(text, notes, filterVague, casual, follow = false) {
         const weight = title.has(owner) ? 3 : summary.has(owner) ? 1.5 : 0.8
         score += (term === owner ? weight : weight * 0.7) * Math.log((known.length + 1) / (df + 0.5))
       }
-      const maybe = telling && !strong && !firmOnly
-      if (filterVague && maybe) matches.set(note, query.filter(word => all.has(word)))
-      return { note, strong, firm, maybe, score, hideDetail }
+      const maybe = telling && !strong && !firmOnly && !elsewhere && !onlyWhen(kept)
+      if (filterVague && maybe) matches.set(note, query.filter(word => kept.has(word)))
+      // A name says more than a stray pair of characters, however rare that is.
+      const named = maybe && !!question && [...kept].some(word => /^[a-z]/.test(word))
+      return { note, strong, firm, maybe, score, hideDetail, named }
     })
-    .sort((a, b) => b.score - a.score || b.note.at - a.note.at)
+    .sort((a, b) => Number(b.named) - Number(a.named) || b.score - a.score || b.note.at - a.note.at)
   const firm = found.some(one => one.firm && one.strong)
   return {
-    matches, frequent, firm,
+    matches, frequent, firm, spent,
     // Next to a firm match, one that is not is only a guess.
     sure: found.filter(one => firm ? (one.firm && one.strong) : one.strong)
       .map(({ note, hideDetail }) => hideDetail ? { ...note, summary: '' } : note),
@@ -619,8 +878,9 @@ function related(text, notes, filterVague, casual, follow = false) {
  * Uses only up-to-date saved summaries (never generated keywords or local cues), requires
  * genuine title alignment so private summaries cannot leak, and still emits title + ID only.
  * @param {string} text @param {(Note & { summaryText?: string })[]} notes @param {boolean} semantic @param {number} started
+ * @param {Question | null} question
  */
-function followSummaryMatch(text, notes, semantic, started) {
+function followSummaryMatch(text, notes, semantic, started, question) {
   const known = notes.map((note) => {
     const summaryText = note.summaryText ?? ''
     const source = [note.title, summaryText].join('\n').normalize('NFKC').toLowerCase()
@@ -644,15 +904,18 @@ function followSummaryMatch(text, notes, semantic, started) {
   })
   const query = [...new Set(wanted)].filter((word) => word !== null)
   if (query.length < 3) return []
-  const qVec = semantic && /[\u3400-\u9fff]/.test(text) ? embedding(text) : null
-  const qChars = qVec ? new Set(Array.from(text).filter(c => c >= '\u3400' && c <= '\u9fff' && !HAN_SKIP.has(c))) : null
+  const proofFor = proofOf(text, question, spread)
+  const about = question?.subject ?? text
+  const qVec = semantic && /[\u3400-\u9fff]/.test(about) ? embedding(about) : null
+  const qChars = qVec ? new Set(Array.from(about).filter(c => c >= '\u3400' && c <= '\u9fff' && !HAN_SKIP.has(c))) : null
   /** @type {{ note: Note, score: number }[]} */
   const candidates = []
   for (const { note, summaryText, source, title, summary, visible, owners } of known) {
     if (!summaryText) continue
-    const hit = shared(source, wanted, visible, rare, owners)
+    const proof = proofFor(note.title, source)
+    const hit = shared(source, wanted, visible, rare, owners, proof)
     if (hit.count < 3 || !hit.telling) continue
-    const titleHit = shared(source, wanted, title, rare, owners).count >= 1
+    const titleHit = shared(source, wanted, title, rare, owners, proof).count >= 1
     let aligned = titleHit
     if (!aligned && qVec && qChars && qVec.count >= 3 && qVec.norm > 0 && Date.now() - started <= SEMANTIC_MS) {
       let sharedTitleChars = 0
@@ -668,7 +931,7 @@ function followSummaryMatch(text, notes, semantic, started) {
     let score = hit.count
     const counted = new Set()
     for (const term of query) {
-      if (!visible.has(term)) continue
+      if (!hit.kept.has(term)) continue
       const df = spread.get(term) ?? 0
       const owner = owners.get(term) ?? term
       if (counted.has(owner)) continue
@@ -794,10 +1057,20 @@ function titleNarrower(subject, title) {
   return false
 }
 
+/** Whether all that is shared tells when or how much. "半小时" also has the pair "半小".
+ * @param {string[]} hits */
+const onlyCircumstances = (hits) => hits.every(h => CIRCUMSTANCES.has(h) ||
+  hits.some(o => CIRCUMSTANCES.has(o) && (o[0] === h[1] || o[1] === h[0])))
+
 /** Does a single shared phrase still have evidence outside the phrase itself?
  * Keep literal names and short questions on the lexical path.
  * @param {string} text @param {string[]} hits @param {Candidate} candidate */
 function supportsPhrase(text, hits, { note, fields }) {
+  // When or how much something was is no subject. Then the rest of the question has to fit.
+  if (hits.length > 0 && onlyCircumstances(hits)) {
+    const others = embedding(hits.reduce((left, h) => left.replaceAll(h, ' '), text))
+    return others.count >= 3 && others.norm > 0 && measure(others, fields).score >= (fields.length === 3 ? 0.12 : 0.20)
+  }
   // Preserve longer phrases, exact short titles and technical names.
   if (hits.length !== 1 || note.title === hits[0] || /^[a-z0-9]/.test(hits[0])) return true
   if (note.title.includes(hits[0]) && note.summary.includes(hits[0])) return true
@@ -858,7 +1131,8 @@ function noteVectors(note, stored) {
   const { title, summary, words = '' } = note
   const prior = vectors.get(stored)
   if (prior && prior.title === title && prior.summary === summary && prior.words === words) return prior.vectors
-  const fields = [embedding(title), ...[summary, words].filter(Boolean).map(embedding)]
+  // Without the noun that only tells what was asked, or 电影 would resemble every title that ends in 影响.
+  const fields = [embedding(title.replace(TITLE_ASPECT, '')), ...[summary, words].filter(Boolean).map(embedding)]
   vectors.set(stored, { title, summary, words, vectors: fields })
   return fields
 }
@@ -872,6 +1146,26 @@ function focus(text) {
   if (questions.length === 1) return questions[0]
   const candidates = clauses.filter(s => /[\u3400-\u9fff]{4}/.test(s))
   return candidates.length === 1 ? candidates[0] : text
+}
+
+/** Whether a note picked by likeness alone, without one word in common, may stand. A name the note never
+ * mentions speaks against it. A short question gives a model little to go by, and then even the nearest of
+ * all notes can be about anything. The same goes for a note whose shared words were `refused` as evidence.
+ * Then the character table has to see some likeness too, in the rest of the question.
+ * @param {Question | null} question @param {Note} note @param {Note} stored @param {string} [refused] */
+function standsAlone(question, note, stored, refused = '') {
+  if (!question) return true
+  if (lacksNames(question, note, 5)) return false
+  if (!question.size) return false
+  if (question.size > 5 && !refused) return true
+  // "几号公布" fits any note that waits for something. Only what comes before it is the subject.
+  const topic = refused ? question.subject.replace(ASKED_ABOUT, ' ') : question.subject
+  // Nor is one character in common that is less than half of the subject, as in 摇号 and 挂号.
+  const source = note.title + note.summary + (note.words ?? '')
+  const said = tellingChars(topic), common = [...said].filter(c => source.includes(c))
+  const stray = refused && common.length === 1 && said.size > 2 ? common[0] : ''
+  const query = embedding(Array.from(topic).filter(c => !refused.includes(c) && c !== stray).join(''))
+  return query.norm > 0 && noteVectors(note, stored).some(v => v.count >= 2 && v.norm > 0 && cosine(query, v) >= 0.30)
 }
 
 /** Do not choose from a partially scanned project.
@@ -933,7 +1227,7 @@ function semanticMatches(text, notes, { maybe, matches, frequent }, started, sta
     if (kept.length || !runner || runner.score < 0.35 || rejected.has(runner.note)) return kept
     const left = new Set(terms(note.title))
     const right = new Set(terms(runner.note.title))
-    const linked = terms(text).some(t => t && !VAGUE.has(t) && !frequent(t) && left.has(t) && right.has(t))
+    const linked = terms(text).some(t => t && !VAGUE.has(t) && !ASPECTS.has(t) && !CIRCUMSTANCES.has(t) && !frequent(t) && left.has(t) && right.has(t))
     return linked ? [note, runner.note] : kept
   }
   // A clear title with two separate points of agreement can stand on its own when
@@ -1022,13 +1316,17 @@ function proseOf(text) {
   }).join('\n')
 }
 
+/** The start of a long text, without a value that the limit cut in two: its rest would pass for a word.
+ * @param {string} text @param {number} max */
+const opening = (text, max) => text.length <= max ? text : text.slice(0, max).replace(/[\w+/=.~-]+$/, '')
+
 /** Extract clean, redacted topical terms from one user message for in-memory matching only.
  * @param {string} text */
 function extractLocalTerms(text) {
   const stripped = proseOf(text).trimStart().replace(/^(?:\[回忆\]|【回忆】|\[recall\])/i, '').trimStart()
   if (!stripped || stripped.startsWith('/')) return []
-  const sample = Array.from(stripped.slice(0, LOCAL_CUE_INPUT_CHARS * 2)).slice(0, LOCAL_CUE_INPUT_CHARS).join('')
-  const plain = hide(sample).normalize('NFKC').toLowerCase()
+  const sample = Array.from(hide(opening(stripped, LOCAL_CUE_INPUT_CHARS * 2))).slice(0, LOCAL_CUE_INPUT_CHARS).join('')
+  const plain = sample.normalize('NFKC').toLowerCase()
   /** @type {string[]} */
   const found = []
   const seen = new Set()
@@ -1135,8 +1433,7 @@ function exclude(state, id) {
   if (!state.excluded.includes(id)) state.excluded.push(id)
   delete state.notes[id]
   localCues.delete(id)
-  dropWeakHints(id)
-  if (stopLocal) void stopLocal()
+  wipeLocal()
 }
 
 // General knowledge, standalone utility tasks and explicitly separate greenfield work
@@ -1189,7 +1486,8 @@ function progressTopic(query) {
   const zh = /^(?:目前|现在|当前)?\s*(.{2,48}?)\s*(?:的)?(?:目前|现在|当前)?(?:(?:进度|进展|状态)(?:如何|怎么样|到哪[里儿]?)(?:了)?|怎么样了|做到哪[里儿]?了)$/.exec(q)
   const en = /^(?:how(?: is|['’]s) (.+?) going|(?:what(?: is|['’]s) (?:the )?)?(?:status of|progress on) (.+))$/.exec(q)
   const topic = compactTopic(zh?.[1] ?? en?.[1] ?? en?.[2] ?? '').replace(/^(?:我们做的|我做的|我们的|这个|那个)/, '')
-  if (!topic || !terms(topic).some(t => t && !VAGUE.has(t))) return null
+  // "结果怎么样了" names no work. It would list every title with that word.
+  if (!topic || !terms(topic).some(t => t && !VAGUE.has(t) && !ASKED_NOUNS.includes(t))) return null
   return topic
 }
 
@@ -1284,7 +1582,7 @@ function agentLabel(agent, currentAgent) {
  * A few plain lines, the task first: this is a hint, not a second set of instructions. Of `earlier`
  * only the titles are given: the agent knows by them what is meant, however it is put, where
  * comparing words does not, and finds the id by the title.
- * @param {Note[]} notes @param {Note[]} earlier @param {boolean} zh
+ * @param {Row[]} notes @param {Note[]} earlier @param {boolean} zh
  * @param {'resume'|'weak'|'strong'|'normal'} kind @param {string} [currentAgent]
  */
 function hint(notes, earlier, zh, kind, currentAgent = '') {
@@ -1321,13 +1619,21 @@ function hint(notes, earlier, zh, kind, currentAgent = '') {
   let room = budget - Array.from(first + last).length - 2
   const lines = []
   const ids = []
-  const rows = notes.map(({ id, title, summary, at, agent }) => {
+  const rows = notes.map(({ id, title, summary, cue, at, agent }) => {
     const time = kind === 'resume' ? stamp(at) : ago(at, zh)
     const from = agentLabel(agent, currentAgent)
+    const snippet = !summary && cue ? cue : ''
     /** @param {string} tag */
-    const format = (tag) => zh
-      ? `${time}「${title}」${summary ? `，${summary}` : ''}（${tag ? `来自 ${tag}，` : ''}id: ${id}）`
-      : `${time}, "${title}"${summary ? `: ${summary}` : ''} (${tag ? `from ${tag}, ` : ''}id: ${id})`
+    const format = (tag) => {
+      if (zh) {
+        const tail = `${tag ? `来自 ${tag}，` : ''}id: ${id}`
+        const meta = snippet ? `摘要提及：${snippet}；${tail}` : tail
+        return `${time}「${title}」${summary ? `，${summary}` : ''}（${meta}）`
+      }
+      const tail = `${tag ? `from ${tag}, ` : ''}id: ${id}`
+      const meta = snippet ? `summary mentions: ${snippet}; ${tail}` : tail
+      return `${time}, "${title}"${summary ? `: ${summary}` : ''} (${meta})`
+    }
     const tagged = format(from)
     const plain = from ? format('') : tagged
     return { id, tagged, plain, taggedSize: Array.from(tagged).length + 1, plainSize: Array.from(plain).length + 1 }
@@ -1424,14 +1730,258 @@ function distinct(notes) {
   return kept
 }
 
+// What speaks against a summary -------------------------------------------------------------------
+//
+// The same words in the opposite direction, for another version or for another product still share almost
+// everything with an old chat, and a model scores them as high as the same matter. The title and ID stay
+// useful then. The summary would answer the wrong question.
+
+/** Sides of a matter of which a chat is about one. @type {[RegExp, RegExp][]} */
+const OPPOSITES = [
+  [/导入/, /导出/], [/上传/, /下载/], [/升级/, /降级|回退|回滚/], [/上架/, /下架/], [/开启|打开/, /关闭|关掉/],
+  [/注册|登录/, /注销|退出登/], [/入职/, /离职/], [/入库|到货/, /出库|发货/], [/付款|支付(?!宝)|扣款/, /退款/], [/买家/, /卖家/],
+  [/白天/, /夜间|夜里|深夜|半夜|晚上/], [/微信/, /支付宝/], [/安卓|android/, /苹果|\bios\b|iphone|ipad/], [/windows/, /\bmac(?:os)?\b|linux/],
+  [/内网/, /外网/], [/上行/, /下行/], [/线上/, /线下/],
+]
+/** "水温太高", "压力不足": a quantity and which way it is off. */
+const AMOUNT = /([\u3400-\u9fff]{2})(?:太|过|偏|很|又|更|变|还)*(?:([高多大快长亮强])|([低少小慢短暗弱]|不足|不够))/g
+/** "Vue 3", "Flutter 升级到 3.19", "安卓 14". Counted things, such as "Redis 3 个节点", have no version. */
+const EDITION = /([a-z][a-z+#]*|安卓|鸿蒙|版本)\s?(?:的|从|由|已|要|刚)?(?:升级到?|降级到?|更新到|升到|降到|换到|版本)?\s?v?(\d+(?:\.\d+)*)(?![\d.]*\s?(?:[%度个条次台份天小分秒年月日号人倍元块行页张位]|[kmgt]?b\b|ms\b))/g
+/** Names of a kind of thing. They tell no product from another. */
+const KINDS = new Set('app api ip url web ui pdf wifi wi-fi gps usb cpu gpu pc tv id ai vip ok bug log sdk'.split(' '))
+
+/** @param {string} text Normalized. @returns {Map<string, string[]>} Versions by the name before them. */
+function editions(text) {
+  /** @type {Map<string, string[]>} */
+  const found = new Map()
+  for (const [, name, version] of text.matchAll(EDITION)) found.set(name, [...(found.get(name) ?? []), version])
+  return found
+}
+
+/** Whether a question is plainly about something else than what is visible of the note: the other direction,
+ * version, platform or product. What a question merely adds is no contradiction.
+ * @param {string} text @param {{ title: string, summary: string }} note */
+function contradicts(text, note) {
+  // "不是导出，是导入" is about importing.
+  const question = normalized(text).replace(/(?:不是|并非|而非)[^\s，。,.;；!！?？]{0,12}/g, ' ')
+  const title = normalized(note.title)
+  if (title.length >= 4 && question.includes(title)) return false
+  const shown = visibleText(note)
+  /** @param {RegExp} a @param {RegExp} b */
+  const crossed = (a, b) => a.test(question) && !b.test(question) && b.test(shown) && !a.test(shown)
+  if (OPPOSITES.some(([a, b]) => crossed(a, b) || crossed(b, a))) return true
+  const amounts = [...shown.matchAll(AMOUNT)]
+  const mine = [...question.matchAll(AMOUNT)]
+  for (const [, noun, up] of mine) {
+    // Someone who mentions both ways compares them.
+    if (mine.some(([, other, way]) => other === noun && !way !== !up)) continue
+    const same = amounts.filter(([, other]) => other === noun)
+    if (same.length && same.every(([, , way]) => !way !== !up)) return true
+  }
+  const theirs = editions(shown)
+  for (const [name, asked] of editions(question)) {
+    const others = theirs.get(name)
+    if (others && !asked.some(a => others.some(b => a === b || a.startsWith(b + '.') || b.startsWith(a + '.')))) return true
+  }
+  const asked = products(question), named = products(title)
+  return asked.length > 0 && named.length > 0 && !asked.some(t => containsName(shown, t)) &&
+    !named.some(t => containsName(question, t))
+}
+
+/** The Latin names in a text, without those of a mere kind of thing. @param {string} text */
+const products = (text) => [...new Set(terms(text))].flatMap(t => t && /^[a-z]/.test(t) && !KINDS.has(t) ? [t] : [])
+
+/** @param {{ title: string, summary: string }} note */
+const visibleText = (note) => normalized(note.title) + '\n' + normalized(note.summary)
+
+/** Whether a character says something by itself. @param {string} c */
+const tells = (c) => c >= '\u3400' && c <= '\u9fff' && c !== '啥' && !HAN_SKIP.has(c)
+
+/** Several names together can tell a chat apart where each of them is in many. `one`: only this note has them
+ * all, and one of them in its title. `many`: the names lead to more than this chat. Another note has them all
+ * too, and nothing that the question says is only in this one, or a name is the subject of another note.
+ * Empty: fewer than two names, or one that no note is about.
+ * @param {string} question Normalized. @param {Note} note @param {Note[]} pool @returns {'' | 'one' | 'many'} */
+function namedTogether(question, note, pool) {
+  const names = products(question)
+  if (names.length < 2) return ''
+  const shown = visibleText(note)
+  const others = pool.filter(n => n.id !== note.id)
+  const lacking = names.filter(t => !containsName(shown, t))
+  if (lacking.length) return others.some(n => lacking.some(t => containsName(n.title, t))) ? 'many' : ''
+  const rivals = others.map(visibleText).filter(text => names.every(t => containsName(text, t)))
+  if (!rivals.length) return names.some(t => containsName(note.title, t)) ? 'one' : ''
+  const own = new Set([...question].filter(c => tells(c) && shown.includes(c) && !rivals.some(r => r.includes(c))))
+  return own.size >= 2 ? '' : 'many'
+}
+
+/** What a question and the visible part of a note literally share, apart from what is common in the project.
+ * Characters next to each other in the question are one point. `phrase`: a whole word is repeated.
+ * `whole`: the question names all of the title but a character of a long one, or says nothing that is not
+ * in the note. Then nothing points elsewhere.
+ * @param {string} text @param {Note} note @param {Note[]} pool */
+function sharedPoints(text, note, pool) {
+  const question = normalized(text)
+  const title = normalized(note.title)
+  const shown = visibleText(note)
+  const all = pool.map(visibleText)
+  /** @param {string} part */
+  const rare = (part) => all.filter(other => other.includes(part)).length <= Math.max(2, pool.length * RARE)
+  const names = [...new Set(terms(question))].flatMap(t => t && /^[a-z0-9]/.test(t) ? [t] : [])
+  let phrase = names.length > 0
+  let inTitle = 0, inSummary = 0
+  const met = new Set()
+  let titleRun = false, summaryRun = false
+  for (let i = 0; i < question.length; ) {
+    let end = i
+    while (end < question.length && tells(question[end]) && shown.includes(question.slice(i, end + 1))) end++
+    if (end === i) {
+      titleRun = summaryRun = false
+      i++
+      continue
+    }
+    if (end - i > 1) phrase = true
+    // "新号" is rare where both of its characters are not.
+    const word = end - i > 1 && rare(question.slice(i, end))
+    for (const c of question.slice(i, end)) {
+      if (met.has(c) || (!word && !rare(c))) continue
+      met.add(c)
+      if (title.includes(c)) {
+        if (!titleRun) inTitle++
+        titleRun = true
+      } else {
+        if (!summaryRun) inSummary++
+        summaryRun = true
+      }
+    }
+    i = end
+  }
+  const said = [...new Set(question)].filter(tells)
+  const own = [...new Set(title)].filter(tells)
+  const missing = own.filter(c => !question.includes(c)).length
+  const whole = (own.length + names.length > 0 && missing <= (own.length >= 7 ? 1 : 0) &&
+      products(title).every(t => containsName(question, t))) ||
+    (said.length >= 3 && said.every(c => shown.includes(c)) && names.every(t => containsName(shown, t)))
+  return { phrase, names: names.filter(t => containsName(title, t) && rare(t)).length, inTitle, inSummary, whole }
+}
+
+/** A chat on its way into a hint. `faint`: worth a title and an ID only (plus an optional single-clause
+ * `cue` when the title drifted and only the summary explains the match). `engine`: the optional engine is sure
+ * of it, by the text it has read, and `alone` if the words in common would not do.
+ * @typedef {Note & { faint?: boolean, cue?: string, engine?: { read: string, alone: boolean } }} Row */
+
+/**
+ * Extracts a single matching clause from `summary` when a faint match came from the summary rather than
+ * a drifted title, so the receiving model can see why an unrelated-looking title was suggested without
+ * receiving unrelated parts of that chat's summary.
+ * @param {Note} note @param {string} summary Authorized, redacted saved summary.
+ * @param {string} text Redacted user input. @param {Note[]} pool @param {Question | null} question
+ */
+function summaryCue(note, summary, text, pool, question) {
+  if (!summary) return ''
+  const clean = proseOf(text)
+  if ([text, clean].some(said => contradicts(said, { title: note.title, summary }))) return ''
+  const titleNorm = normalized(note.title)
+  const summaryNorm = normalized(summary)
+  const asked = normalized(clean)
+
+  // If the title already names the matched product or topic, a title + ID hint is already self-explanatory.
+  const askedNames = products(asked).filter(t => !COMMON_NAMES.has(t))
+  if (askedNames.some(t => containsName(note.title, t))) return ''
+
+  /** @type {Map<string, number>} */
+  const spread = new Map()
+  for (const n of pool) {
+    for (const term of new Set(terms([n.title, n.summary, n.words ?? ''].join('\n')))) {
+      if (term) spread.set(term, (spread.get(term) ?? 0) + 1)
+    }
+  }
+  const rare = (/** @type {string} */ t) => !VAGUE.has(t) && (spread.get(t) ?? 0) <= Math.max(2, pool.length * RARE)
+  const proof = proofOf(clean, question, spread)(note.title, titleNorm + '\n' + summaryNorm)
+  const wanted = terms(clean)
+  if (shared(titleNorm, wanted, new Set(terms(note.title)), rare, new Map(), proof).count > 0) return ''
+
+  // Require clear literal evidence inside the summary: either a rare distinctive name or 2+ rare Chinese points.
+  /** @type {string[]} */
+  const anchors = []
+  for (const name of askedNames) {
+    if (!containsName(summary, name)) continue
+    const docsWith = pool.filter(n => containsName([n.title, n.summary].join('\n'), name)).length
+    if (docsWith <= Math.max(2, pool.length * RARE)) anchors.push(name)
+  }
+  if (!anchors.length) {
+    const hit = shared(summaryNorm, wanted, new Set(terms(summary)), rare, new Map(), proof)
+    if (hit.count >= 2 && hit.telling && !hit.pairsOnly) {
+      for (const term of hit.kept) {
+        if (!/^[a-z0-9]/.test(term) && summaryNorm.includes(term)) anchors.push(term)
+      }
+    }
+  }
+  if (!anchors.length) return ''
+
+  const clauses = summary.split(/[，,。；;！!？?\n]+/).map(c => c.trim()).filter(Boolean)
+  // A single-clause summary would disclose the whole summary verbatim; only slice multi-clause summaries.
+  if (clauses.length < 2) return ''
+  let best = ''
+  let bestHits = 0
+  for (const clause of clauses) {
+    const normClause = normalized(clause)
+    const hits = anchors.filter(a => /^[a-z0-9]/.test(a) ? containsName(clause, a) : normClause.includes(a)).length
+    if (hits > bestHits || (hits > 0 && hits === bestHits && Array.from(clause).length < Array.from(best).length)) {
+      best = clause
+      bestHits = hits
+    }
+  }
+  if (!best) return ''
+  // Only show the clause when it actually represents a pivoted topic rather than repeating the title's own subject.
+  const normBest = normalized(best)
+  const titleChars = [...tellingChars(titleNorm)]
+  const titleOverlap = titleChars.filter(c => normBest.includes(c)).length
+  if (titleOverlap >= 2 || products(titleNorm).some(t => containsName(best, t))) return ''
+  const chars = Array.from(best)
+  if (chars.length <= CUE_CHARS) return best
+  const pos = anchors.map(a => normBest.indexOf(a)).find(i => i >= 0) ?? 0
+  const start = Math.max(0, Math.min(chars.length - CUE_CHARS, pos - Math.floor(CUE_CHARS / 3)))
+  const slice = chars.slice(start, start + CUE_CHARS).join('').trim()
+  return (start > 0 ? '…' : '') + slice + (start + CUE_CHARS < chars.length ? '…' : '')
+}
+
+/** Whether a clear match may give its summary. The last check for every mode, also when no engine has scored.
+ * Someone who takes up an old chat by name decides that alone, unless it plainly is another matter.
+ * @param {Row} note @param {string} text All that was said, redacted.
+ * @param {boolean} resumed @param {Note[]} pool */
+function upheld(note, text, resumed, pool) {
+  if (!note.summary) return true
+  if ([text, proseOf(text)].some(said => contradicts(said, note))) return false
+  // An engine that compared only a part of the message cannot vouch for the rest.
+  const { engine } = note
+  const vouched = !!engine && normalized(engine.read) === normalized(text)
+  if (resumed) return true
+  const { whole, inTitle, inSummary } = sharedPoints(proseOf(text), note, pool)
+  const together = namedTogether(normalized(proseOf(text)), note, pool)
+  if (engine?.alone) return vouched && together !== 'many'
+  if (whole || together === 'many') return whole
+  // The subject alone, as in "客服话术培训请谁来讲", may be about any side of it. An engine without a doubt
+  // settles that, and so do several names that only this chat has together. Names alone never do: "game7
+  // 和 arc 哪个好玩" is about neither of the troubles with them.
+  return inSummary > 0 || (inTitle > 0 && (vouched || together === 'one'))
+}
+
 // Replayed IDs are scoped to the receiving chat. Never store the prompt or the
 // generated hint, and never replace an already shown winner with a weaker match.
 const MAX_LINKS = 1500
 
-/** @param {State} state @param {string} id @param {string[]} ids */
-function rememberHints(state, id, ids) {
+/** @param {State} state @param {string} id @param {string} source */
+const linkOf = (state, id, source) => state.links.find(([to, from]) => to === id && from === source)
+
+/** A pair never turns weak again once it was confirmed or came from a clear match. One hint may have both.
+ * @param {State} state @param {string} id @param {string[]} ids @param {Set<string>} [faint] The weak ones. */
+function rememberHints(state, id, ids, faint) {
   for (const source of ids) {
-    if (!state.links.some(([to, from]) => to === id && from === source)) state.links.push([id, source])
+    const link = linkOf(state, id, source)
+    const weak = !!faint?.has(source)
+    if (!link) state.links.push(weak ? [id, source, 'weak'] : [id, source])
+    else if (!weak) link.length = 2
   }
   if (state.links.length > MAX_LINKS) state.links = state.links.slice(-MAX_LINKS)
 }
@@ -1501,26 +2051,16 @@ kettu.on('session.beforeSend', async ({ sessionId, session, text }) => {
       }
       if (!followCandidate(query, intent)) return
     }
-    const match = await matchHint(state, keyOf(session), sessionId, query, intent, started, browse, follow, /[\u3400-\u9fff]/.test(start), session.agent ?? '', revision, summarizeOn, keywordsOn, input.slice(0, QUERY_CHARS * 2))
+    const match = await matchHint(state, keyOf(session), sessionId, query, intent, started, browse, follow, /[\u3400-\u9fff]/.test(start), session.agent ?? '', revision, summarizeOn, keywordsOn, opening(input, QUERY_CHARS * 2))
     if (!match || !currentReceiver(state, sessionId, keyOf(session)) || match.revision !== preferenceRevision) return
     if (match.selected.some(n => !n || !current(state, n))) return
     const sourceId = match.ids[0]
-    const seenLink = state.links.some(([to, from]) => to === sessionId && from === sourceId)
+    const link = linkOf(state, sessionId, sourceId)
     const cue = follow && intent ? normalized(query).replace(POLITE, '') : ''
     const explicitBack = !!(cue && (HISTORY.test(cue) || /^(?:resume\b|说回|回到|聊回)/.test(cue)))
-    const upgrade = !!(explicitBack && weakHints.has(weakKey(sessionId, sourceId)))
-    if (follow && (state.muted.includes(sessionId) || (seenLink && !upgrade))) return
-    rememberHints(state, sessionId, match.ids)
-    for (const id of match.ids) {
-      const k = weakKey(sessionId, id)
-      if (!follow && !browse && !intent && match.kind === 'weak') weakHints.add(k)
-      else weakHints.delete(k)
-    }
-    while (weakHints.size > MAX_LINKS) {
-      const oldest = weakHints.keys().next().value
-      if (oldest === undefined) break
-      weakHints.delete(oldest)
-    }
+    const upgrade = explicitBack && link?.[2] === 'weak'
+    if (follow && (state.muted.includes(sessionId) || (link && !upgrade))) return
+    rememberHints(state, sessionId, match.ids, !follow && !browse && !intent ? match.faint : undefined)
     changed = true
     return { attach: [{ title: match.title, text: match.text }] }
   } finally {
@@ -1556,6 +2096,7 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
     }
     if (!keywords) note.words = ''
   }
+  const allowedSummary = new Map(notes.map(n => [n.id, n.summary]))
   const range = intent?.range
   if (range) {
     notes = notes.filter((n) => {
@@ -1566,6 +2107,11 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   if (!notes.length) return
   const status = !follow && !intent && adaptive && !strict && !browse ? progressTopic(query) : null
   const topic = status || intent?.topic || query
+  // Someone who browses or says "继续影响评估" wants old chats, whatever word they share. "上次地震有啥影响吗"
+  // names a subject, which has to match there too. Names in it are looked up below.
+  // Pasted code and quotes may name anything. What the user asks about is in the words around them.
+  const about = browse ? null : dissect(proseOf(topic))
+  const question = !about || !intent ? about : about.size ? { ...about, names: new Set() } : null
   /** @type {string | null} */
   let subject = null
   if (intent && !intent.bare && !intent.title) {
@@ -1580,12 +2126,22 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
     }
     if (!notes.length) return
   }
+  // Likeness is measured with the one question in a long message, so that is what has to have a subject.
+  const spoken = intent || status ? topic : focus(query)
+  const core = intent ? null : spoken !== topic && spoken.length <= 100 ? dissect(proseOf(spoken)) : question
   const recent = notes.filter((note) => note.at >= started - RECENT)
   const wide = !intent && !strict && (!adaptive || browse)
   if (!browse && !intent && !status && !wide && skipAutomatic(query)) return
   const useSemantic = semantic && adaptive && !strict && !browse && !follow
+  /** @type {Map<string, string>} */
+  let spent = new Map()
+  /** Weak matches that had at least one non-refused lexical word in common. @type {Set<string>} */
+  const lexicalWeak = new Set()
   /** @type {Note[]} */
   let chosen = []
+  /** Matches by a technical name or two separate points, even where they are too weak to claim much.
+   * @type {Set<string>} */
+  const literal = new Set()
   // A named status check can search the entire retention window if recent
   // work did not match. A bare status check stays within seven days.
   let weak = status !== null
@@ -1622,9 +2178,14 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
     }
     if (!chosen.length) {
       // Someone who refers back or asks for old chats wants the candidates, however long the text.
-      const evidence = related(topic, notes, useSemantic || follow, !intent && !status && !browse, follow)
+      const evidence = related(topic, notes, useSemantic || follow, !intent && !status && !browse, follow, question)
       const { sure, maybe, matches, firm } = evidence
-      chosen = sure
+      spent = evidence.spent
+      for (const n of matches.keys()) lexicalWeak.add(n.id)
+      for (const { id } of sure) literal.add(id)
+      for (const n of maybe) if (matches.get(n)?.some(t => /^[a-z]/.test(t))) literal.add(n.id)
+      // Strict mode promises clear literal matches. Generated keywords or two stray pairs are not.
+      chosen = strict && !firm ? [] : sure
       if (sure.length && !firm && !wide) weak = true
       if (wide) {
         const guesses = sure.length ? [] : maybe.slice(0, Math.floor(max / 2))
@@ -1637,14 +2198,15 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
           if (anchored.length === 1) chosen = anchored
         }
         if (!strict && !chosen.length && !intent?.title && !intent?.range && summaries && show) {
-          chosen = followSummaryMatch(topic, notes, semantic, started)
+          chosen = followSummaryMatch(topic, notes, semantic, started, question)
         }
       } else if (!strict && !sure.length) {
         // A named subject never falls back to the latest unrelated session.
         weak = true
         // Preserve final question marks that continuation parsing strips from a topic.
-        const semanticText = query.length > 100 ? query : topic
-        chosen = useSemantic ? semanticMatches(semanticText, notes, evidence, started, state) : maybe
+        const semanticText = core?.parted ? core.subject : proseOf(query.length > 100 ? query : topic)
+        chosen = useSemantic ? semanticMatches(semanticText, notes, evidence, started, state)
+          .filter(n => matches.has(n) || standsAlone(core, n, state.notes[n.id], evidence.spent.get(n.id))) : maybe
         // A single Chinese pair in a longer status topic ("乱码" in "表格乱码")
         // cannot by itself identify the work. Keep strong or independent semantic evidence.
         if (status && status.length > 2) chosen = chosen.filter(n => {
@@ -1656,13 +2218,16 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
       }
     }
   }
-  if (refineLocal && useSemantic && !browse && !intent && !status && !wide && !strict && !follow && zh) {
+  // "计划进展如何" has no subject to compare.
+  const hasSubject = !core || core.size > 0 || core.names.size > 0
+  if (refineLocal && useSemantic && !browse && !intent && !status && !wide && !strict && !follow && zh && hasSubject) {
     const live = () => revision === preferenceRevision && currentReceiver(state, sessionId, project)
-    const refined = await refineLocal(query, rawInput, notes, chosen, weak, max, started, live, state)
+    const backed = new Set(chosen.filter(n => !weak || literal.has(n.id) || lexicalWeak.has(n.id)).map(n => n.id))
+    const refined = await refineLocal(query, rawInput, notes, chosen, weak, literal, max, started, live, state)
     if (refined && live()) {
       chosen = refined.chosen.filter((n) => {
         const s = sources.get(n.id)
-        return !!s && current(state, s)
+        return !!s && current(state, s) && (backed.has(n.id) || standsAlone(core, n, s, spent.get(n.id)))
       })
       weak = !!refined.weak
     }
@@ -1672,11 +2237,21 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   const earlier = wide && titles
     ? distinct([...named, ...(browse ? notes : recent)]).slice(named.length, named.length + titles)
     : []
-  const kind = follow ? 'weak' : intent ? 'resume' : weak ? 'weak' : wide ? 'normal' : 'strong'
-  const result = hint(weak || follow ? named.map(n => ({ ...n, summary: '' })) : named, earlier, zh, kind, currentAgent)
+  // Each row is clear or faint by itself. A faint one is a title and an ID, with at most a single
+  // matching summary clause when the title drifted and only the summary explains why it matched.
+  const said = hide(rawInput)
+  /** @type {Row[]} */
+  const rows = named.map((n) => {
+    if (!(weak || follow || (!wide && !upheld(n, said, !!intent, notes)))) return n
+    const cue = !follow && !wide && !status ? summaryCue(n, allowedSummary.get(n.id) ?? '', said, notes, core ?? question) : ''
+    return { ...n, summary: '', faint: true, ...(cue ? { cue } : {}) }
+  })
+  const kind = follow ? 'weak' : intent ? 'resume' : rows.every(n => n.faint) ? 'weak' : wide ? 'normal' : 'strong'
+  const result = hint(rows, earlier, zh, kind, currentAgent)
   if (result) {
+    const faint = new Set(rows.filter(n => n.faint).map(n => n.id))
     const selected = [...named, ...earlier].map(n => sources.get(n.id))
-    return { ...result, kind, revision, selected, title: zh ? '近期会话线索' : 'Recent chat hints' }
+    return { ...result, kind, faint, revision, selected, title: zh ? '近期会话线索' : 'Recent chat hints' }
   }
 }
 
@@ -1703,10 +2278,11 @@ kettu.on('session.turnEnded', async ({ session }) => {
     dirty: true,
     tries: 0,
   }
+  if (had && had.project !== keyOf(session)) wipeLocal()
   if (had?.summary && !had.dirty && had.turn > 0 && had.project === keyOf(session) && !had.waiting) {
     previous.set(state.notes[session.id], { summary: had.summary, words: had.words })
   }
-  await prune()
+  await prune(!had)
   await save()
   await kettu.call('views.refresh', { view: 'home' })
 })
@@ -2487,7 +3063,7 @@ kettu.on('view.action', async ({ action, row, values, locale }) => {
     const offer = offers.get(action)
     const stale = { error: zh ? '任务或设置已变化，请刷新后重新确认。' : 'The selection changed. Refresh and confirm again.' }
     if (!offer || writing || (offer.single && row !== offer.notes[0].id)) return stale
-    await prune()
+    if (await prune()) await save()
     const [enabled, limit] = await Promise.all([on('summarize', true), number('dailyLimit', 30)])
     const left = Math.max(0, Math.floor(limit) - (state.spent.day === today() ? state.spent.count : 0))
     if (offers.get(action) !== offer || writing || !enabled || offer.max > left + offer.extra) return stale
@@ -2541,12 +3117,8 @@ kettu.on('view.action', async ({ action, row, values, locale }) => {
   for (const id of gone) {
     delete state.notes[id]
     localCues.delete(id)
-    dropWeakHints(id)
   }
-  if (action === 'clear') {
-    localCues.clear()
-    weakHints.clear()
-  }
+  if (action === 'clear') localCues.clear()
   state.forgotten.push(...gone)
   await save()
   if (stopLocal) await stopLocal()

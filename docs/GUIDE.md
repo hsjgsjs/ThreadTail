@@ -36,10 +36,20 @@ Requires **Kettu 0.1.109** or later. No project is selected on first install.
 2. Open the **ThreadTail** plugin page, review the data-flow notice, select your projects, and save.
 3. With **Write summaries** on (default), saving backfills up to 5 recent idle chats per selected project (30 requests/day default). To use titles only with zero light-model calls, turn off **Write summaries** before selecting projects.
 
+### Which Package to Install
+
+[GitHub Releases](https://github.com/hsjgsjs/ThreadTail/releases) will offer two packages with the 2.0.0 release. They share one internal name, so install only one:
+
+- **`threadtail-2.0.0-native.zip` (native build):** Asks for `native` in addition to the five basic permissions, to run the optional on-device model. This is also the build meant for the Marketplace.
+- **`threadtail-1.9.6.zip` (classic build):** No `native` permission and no on-device model. Recall, summaries, and redaction fixes are the same.
+
+When an older version updates to 2.0.0, Kettu waits for you to accept the new permission. If you decline, the installed version stays as it is and does **not** receive these fixes. To get them without `native`, disable the old version and install the classic ZIP yourself, then review your projects and settings.
+
 ### Deletion & Cleanup
 
 - Deleting a Kettu chat removes its local title, summary, and keywords when you open the plugin page or at the next background wake (normally every 10 minutes).
 - Archived chats stay out of hints and follow retention settings. Cleanup makes no model calls.
+- With the on-device model on, this cleanup also ends its process and the note text it holds in memory. So do expired notes, bulk pruning, and chats moved to another project. When a new chat merely rolls a single oldest note over the retention count limit (with settings unchanged), the worker drops and wipes that evicted note from its in-memory cache and confirms the remaining count, falling back to stopping the process on any doubt. The next new chat starts it again. A temporary read error in Kettu never deletes anything.
 - You can forget any note, clear all summaries and keywords, or deselect a project at any time (requests already sent cannot be recalled).
 
 ## Manual Summaries & Cost Control

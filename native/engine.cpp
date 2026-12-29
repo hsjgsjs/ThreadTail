@@ -1,6 +1,8 @@
 // Cross-platform CPU semantic worker (Linux, macOS, Windows) for ThreadTail.
 // All resources are read relative to the installed executable.
 // Keeps a bounded in-memory LRU cache of recent note vectors for the process lifetime only.
+// {"id":1,"q":"...","docs":["..."]} is answered with {"id":1,"scores":[...],"cached":n}, and
+// {"id":2,"forget":["..."]} drops these texts and is answered with {"id":2,"forgot":n,"cached":n}.
 // No session identifiers, persistent index, core dumps, network access, or text logs.
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -12,6 +14,7 @@
 #include <windows.h>
 #include <fcntl.h>
 #include <io.h>
+#include <malloc.h>
 #else
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -20,17 +23,24 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
+#include <malloc/malloc.h>
+#else
+#include <malloc.h>
 #endif
 #endif
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <list>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -50,6 +60,63 @@ static constexpr size_t MAX_LINE_BYTES = 262144;
 static constexpr size_t MAX_TEXT_BYTES = 2048;
 static constexpr size_t MAX_DOCS = 100;
 static constexpr size_t MAX_CACHE_ENTRIES = 256;
+
+static void wipe(void* p, size_t n) {
+    // Called through a volatile pointer, or the compiler would drop a write that nobody reads.
+    static void* (*const volatile fill)(void*, int, size_t) = std::memset;
+    fill(p, 0, n);
+}
+
+// Memory is cleared as it is freed. A dropped text is then gone together with every copy that parsing,
+// tokenizing and caching made of it, and does not linger until something else happens to reuse the place.
+void* operator new(size_t n) {
+    if (void* p = std::malloc(n ? n : 1)) return p;
+    throw std::bad_alloc();
+}
+void operator delete(void* p) noexcept {
+    if (!p) return;
+#if defined(_WIN32)
+    wipe(p, _msize(p));
+#elif defined(__APPLE__)
+    wipe(p, malloc_size(p));
+#else
+    wipe(p, malloc_usable_size(p));
+#endif
+    std::free(p);
+}
+void operator delete(void* p, size_t) noexcept { operator delete(p); }
+
+// Reads requests line by line. The buffer of a standard stream would keep the last of them.
+class Lines {
+    std::string rest;
+public:
+    bool next(std::string& line) {
+        std::array<char, 16384> part;
+        size_t from = 0;
+        for (;;) {
+            const auto end = rest.find('\n', from);
+            if (end != std::string::npos) {
+                std::string(rest, 0, end).swap(line);
+                std::string(rest, end + 1).swap(rest);
+                return true;
+            }
+            from = rest.size();
+#ifdef _WIN32
+            const auto got = _read(0, part.data(), static_cast<unsigned>(part.size()));
+#else
+            const auto got = read(0, part.data(), part.size());
+            if (got < 0 && errno == EINTR) continue;
+#endif
+            if (got <= 0) {
+                std::string().swap(line);
+                line.swap(rest);
+                return !line.empty();
+            }
+            rest.append(part.data(), static_cast<size_t>(got));
+            wipe(part.data(), part.size());
+        }
+    }
+};
 
 static std::u32string decode_utf8(const std::string& bytes) {
     std::u32string out;
@@ -256,8 +323,32 @@ public:
     }
 };
 
+// Working memory for the runtime, aligned for its kernels. It goes back through operator delete as well, so
+// what a note turned into on its way to a vector is cleared with it.
+struct Clearing : OrtAllocator {
+    Ort::MemoryInfo info = Ort::MemoryInfo::CreateCpu(OrtDeviceAllocator, OrtMemTypeDefault);
+    Clearing() : OrtAllocator{} {
+        static constexpr size_t ALIGN = 64;
+        version = ORT_API_VERSION;
+        Alloc = [](OrtAllocator*, size_t n) -> void* {
+            void* raw = operator new(n + ALIGN + sizeof(void*));
+            const auto at = reinterpret_cast<uintptr_t>(raw) + sizeof(void*) + ALIGN - 1;
+            void* p = reinterpret_cast<void*>(at - at % ALIGN);
+            static_cast<void**>(p)[-1] = raw;
+            return p;
+        };
+        Free = [](OrtAllocator*, void* p) {
+            if (p) operator delete(static_cast<void**>(p)[-1]);
+        };
+        Info = [](const OrtAllocator* self) -> const OrtMemoryInfo* {
+            return static_cast<const Clearing*>(self)->info;
+        };
+    }
+};
+
 class Model {
     Weights weights;
+    Clearing clearing;
     Ort::Env env{ORT_LOGGING_LEVEL_FATAL, "threadtail"};
     Ort::MemoryInfo memory = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
     Ort::Session session{nullptr};
@@ -267,13 +358,16 @@ public:
         opt.SetIntraOpNumThreads(threads).SetInterOpNumThreads(1);
         opt.DisableCpuMemArena().DisableMemPattern();
         opt.AddConfigEntry("session.disable_prepacking", "1");
+        Ort::ThrowOnError(Ort::GetApi().RegisterAllocator(env, &clearing));
+        opt.AddConfigEntry("session.use_env_allocators", "1");
         opt.AddConfigEntry("session.load_model_format", "ORT");
         opt.AddConfigEntry("session.use_ort_model_bytes_directly", "1");
         opt.AddConfigEntry("session.use_ort_model_bytes_for_initializers", "1");
         session = Ort::Session(env, weights.data, weights.length, opt);
     }
 
-    Vector embed(Ids ids) {
+    // Written in place, so that no copy of a note's vector is left on the stack.
+    void embed(Ids ids, Vector& v) {
         Ids mask(ids.size(), 1), types(ids.size(), 0);
         const int64_t dims[] = {1, static_cast<int64_t>(ids.size())};
         auto tensor = [&](Ids& x) {
@@ -284,7 +378,6 @@ public:
         const char* outputs[] = {"last_hidden_state"};
         auto result = session.Run(Ort::RunOptions{nullptr}, names, inputs, 3, outputs, 1);
         const auto info = result.at(0).GetTensorTypeAndShapeInfo();
-        Vector v;
         if (info.GetElementType() != ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT ||
             info.GetShape() != Ids{1, dims[1], static_cast<int64_t>(v.size())})
             throw std::runtime_error("shape");
@@ -294,7 +387,13 @@ public:
         if (!(norm > 0) || !std::isfinite(norm)) throw std::runtime_error("norm");
         norm = std::sqrt(norm);
         for (size_t j = 0; j < v.size(); ++j) v[j] = static_cast<float>(cls[j] / norm);
-        return v;
+    }
+
+    // Its kernels keep small buffers of their own between runs. The longest possible input, which says
+    // nothing, takes the place of whatever the last one left there.
+    void overwrite() {
+        Vector none;
+        embed(Ids(256, 103), none);
     }
 };
 
@@ -310,15 +409,23 @@ public:
             lru.splice(lru.begin(), lru, it->second);
             return it->second->second;
         }
-        Vector v = model.embed(tok.encode(text));
         if (lru.size() >= MAX_CACHE_ENTRIES) {
             index.erase(lru.back().first);
             lru.pop_back();
         }
-        lru.emplace_front(text, v);
+        lru.emplace_front(text, Vector());
+        model.embed(tok.encode(text), lru.front().second);
         index[lru.front().first] = lru.begin();
         return lru.front().second;
     }
+    bool forget(const std::string& text) {
+        const auto it = index.find(text);
+        if (it == index.end()) return false;
+        lru.erase(it->second);
+        index.erase(it);
+        return true;
+    }
+    size_t size() const { return lru.size(); }
 };
 
 static double dot(const Vector& a, const Vector& b) {
@@ -362,24 +469,38 @@ int main(int argc, char** argv) try {
 
     Model model(base / "embedding.ort", threads);
     VectorCache cache;
-    model.embed(tokenizer.encode("\xE9\xA2\x84\xE7\x83\xAD"));
+    Vector query;
+    model.embed(tokenizer.encode("\xE9\xA2\x84\xE7\x83\xAD"), query);
     std::cout << R"({"ready":true})" << '\n' << std::flush;
 
-    while (std::getline(std::cin, line)) {
+    Lines input;
+    while (input.next(line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.size() > MAX_LINE_BYTES) return 2;
         auto request = Json::parse(line, nullptr, false);
-        if (!request.is_object() ||
-            !request.contains("id") || !request["id"].is_number_unsigned() ||
+        std::string().swap(line);
+        const bool known = request.is_object() && request.contains("id") && request["id"].is_number_unsigned();
+        if (known && request.contains("forget") && request["forget"].is_array() &&
+            request["forget"].size() <= MAX_CACHE_ENTRIES &&
+            std::all_of(request["forget"].begin(), request["forget"].end(), valid_text)) {
+            size_t forgot = 0;
+            for (const auto& text : request["forget"]) forgot += cache.forget(text.get_ref<const std::string&>());
+            const Json reply{{"id", request["id"]}, {"forgot", forgot}, {"cached", cache.size()}};
+            // The request holds the texts as well. It goes before the answer says that they are gone.
+            request = nullptr;
+            if (forgot) model.overwrite();
+            std::cout << reply << '\n' << std::flush;
+            continue;
+        }
+        if (!known ||
             !request.contains("q") || !valid_text(request["q"]) ||
             !request.contains("docs") || !request["docs"].is_array() ||
             request["docs"].empty() || request["docs"].size() > MAX_DOCS ||
             !std::all_of(request["docs"].begin(), request["docs"].end(), valid_text)) {
             std::cout << "null\n" << std::flush;
-            line.clear();
             continue;
         }
-        const auto query = model.embed(tokenizer.encode(request["q"].get_ref<const std::string&>()));
+        model.embed(tokenizer.encode(request["q"].get_ref<const std::string&>()), query);
         std::vector<double> scores;
         scores.reserve(request["docs"].size());
         for (const auto& doc : request["docs"]) {
@@ -387,8 +508,7 @@ int main(int argc, char** argv) try {
             const double s = dot(query, dv);
             scores.push_back(std::round(s * 100000.0) / 100000.0);
         }
-        std::cout << Json{{"id", request["id"]}, {"scores", scores}} << '\n' << std::flush;
-        line.clear();
+        std::cout << Json{{"id", request["id"]}, {"scores", scores}, {"cached", cache.size()}} << '\n' << std::flush;
     }
     return 0;
 } catch (...) {

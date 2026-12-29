@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "threadtail",
   "displayName": "ThreadTail",
-  "version": "1.9.5",
+  "version": "1.9.6",
   "description": "Lets your agent reference relevant recent chats in the same project. Chinese-only semantics. Excerpts go to your light model by default and matched hints to the current model.",
   "author": {
     "name": "hsjgsjs",
@@ -74,8 +74,8 @@
             "zh-CN": "按话题智能召回"
           },
           "description": {
-            "en": "Strong matches can include summaries; weak matches include titles and IDs only. Works naturally or with cues like “resume yesterday’s Redis chat” and [recall]. Off uses a recent list on the first message and disables automatic follow-ups.",
-            "zh-CN": "强匹配可带摘要，弱匹配只附标题和 ID；日常自然提起或说“继续昨天的 Redis”、[回忆] 均可触发。关闭后首句改用近 7 天的近期列表，中途不自动补充。"
+            "en": "Strong matches can include summaries; weak matches default to titles and IDs (when a title drifted and summaries are allowed, one matching summary clause may explain why). Works naturally or with cues like “resume yesterday’s Redis chat” and [recall]. Off uses a recent list on the first message and disables automatic follow-ups.",
+            "zh-CN": "强匹配可带摘要，弱匹配默认只附标题和 ID（若旧标题已跑偏且允许附摘要，会补出一小句命中的摘要线索）；日常自然提起或说“继续昨天的 Redis”、[回忆] 均可触发。关闭后首句改用近 7 天的近期列表，中途不自动补充。"
           },
           "default": true,
           "showWhen": {

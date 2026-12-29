@@ -52,12 +52,17 @@ export function metrics(turns) {
   }
 }
 
+// The first messages that name one old chat by its title or restate its problem, where its summary is due. A
+// summary is asked for here only. See the note on ambiguous matches below.
+const SUMMARY_DUE = new Set(['switch-after-hit', 'no-repeat', 'decision', 'stock', 'pipeline'].map(chat => `dialogue/${chat}/1`))
+
 // Per-turn checks prevent fixing one case from concealing a regression in another.
 // Vague retrieval probes are diagnostic. A missing summary alone is not a failure:
 // ambiguous matches should not be rewarded for disclosing more information.
 export function gates(turns) {
   const failures = []
   for (const t of turns) {
+    if (SUMMARY_DUE.has(t.key) && !t.detail) failures.push(t.key + '/summaryLost')
     for (const error of t.errors) {
       if (error === 'noSummary') continue
       if (t.suite === 'probe' && t.target && !error.startsWith('wrongSummary/')) continue
@@ -80,9 +85,55 @@ export function compare(base, current) {
       }
     }
   }
+  const regressions = current.failures.filter(key => !before.has(key))
+  // Classic probe matching is deterministic pure JS, so any drop in first-turn recall is a regression.
+  if (!('scored' in current) && current.totals.probe?.byGroup?.['首句换说法'] && base.totals.probe?.byGroup?.['首句换说法']) {
+    const probe = current.totals.probe.byGroup['首句换说法'], prev = base.totals.probe.byGroup['首句换说法']
+    for (const metric of ['hits', 'first', 'clean']) {
+      if (probe[metric] < prev[metric]) regressions.push('probe/' + metric + ' ' + prev[metric] + ' → ' + probe[metric])
+    }
+  }
   return {
     changes,
-    regressions: current.failures.filter(key => !before.has(key)),
+    regressions,
     fixed: base.failures.filter(key => !after.has(key)),
   }
+}
+
+// The same INT8 model rounds a little differently on another processor. Totals over many questions may
+// move by this much. Single conversations, wrong summaries and literal references may not.
+const SLACK = 2
+
+/** The enhanced mode must keep its own level, add no fault to the conversations that the classic mode
+ * does not have, and really use the engine wherever it did before.
+ * @param {any} base @param {any} current @param {any} classic Baseline of the classic mode. */
+export function compareEnhanced(base, current, classic) {
+  const diff = compare(base, current)
+  assert.equal(current.cases, classic.cases, 'Compare both modes on the same scenarios')
+  const known = new Set(classic.failures), scored = new Set(current.scored)
+  const regressions = new Set(diff.regressions)
+  for (const key of current.failures) if (!known.has(key)) regressions.add(key + ' (not in classic mode)')
+  for (const key of base.scored) if (!scored.has(key)) regressions.add(key + '/notScored')
+  const probe = current.totals.probe.byGroup['首句换说法'], before = base.totals.probe.byGroup['首句换说法']
+  for (const metric of ['hits', 'first', 'clean']) {
+    if (probe[metric] < before[metric] - SLACK) regressions.add('probe/' + metric + ' ' + before[metric] + ' → ' + probe[metric])
+  }
+  assert.deepEqual(Object.keys(current.sets), Object.keys(base.sets), 'Question sets changed. Review the enhanced baseline.')
+  for (const [name, { classic: plain, enhanced: now }] of Object.entries(current.sets)) {
+    const was = base.sets[name].enhanced
+    const wasClassic = base.sets[name].classic
+    assert.deepEqual([now.wanted, now.quiet], [was.wanted, was.quiet], name + ': questions changed')
+    const worse = (metric, limit) => { if (now[metric] > limit) regressions.add(name + '/' + metric + ' ' + was[metric] + ' → ' + now[metric]) }
+    for (const metric of ['hits', 'clean']) {
+      if (now[metric] < was[metric] - SLACK) regressions.add(name + '/' + metric + ' ' + was[metric] + ' → ' + now[metric])
+      if (plain[metric] < wasClassic[metric]) regressions.add(name + '/classic/' + metric + ' ' + wasClassic[metric] + ' → ' + plain[metric])
+    }
+    worse('noise', was.noise + SLACK)
+    worse('wrong', was.wrong + SLACK)
+    worse('wrongSummary', Math.min(was.wrongSummary, plain.wrongSummary))
+    for (const [mode, { lost = [] }] of Object.entries({ classic: plain, enhanced: now })) {
+      for (const text of lost) regressions.add(`${name}/${mode}/summaryLost ${text}`)
+    }
+  }
+  return { ...diff, regressions: [...regressions] }
 }

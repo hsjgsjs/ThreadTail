@@ -4,7 +4,8 @@
 
 | 目录 | 内容 |
 | --- | --- |
-| `plugin/` | Kettu 直接加载和上架的目录，含隐藏的 `.kettu/listing.json` |
+| `plugin/` | 经典版，可直接加载，含隐藏的 `.kettu/listing.json`。**不是商店提交的 2.0.0 原生包** |
+| `native/` | 可选本机语义引擎的源码、排序脚本、固定输入哈希，以及原生版版本号 `VERSION` |
 | `plugin/sh.kettu/main.js` | 召回、摘要、设置及页面逻辑。末尾是静态汉字向量表 |
 | `test/` | 基于模拟会话的回归测试 |
 | `dev/` | 离线评测、向量表校验、打包和可选的宿主测试 |
@@ -16,7 +17,7 @@
 
 ```sh
 node --test
-node dev/eval.mjs --check
+node dev/eval.mjs --check   # 经典模式
 python3 dev/build-zh.py --check
 node dev/continuity.mjs
 node dev/everyday.mjs
@@ -29,6 +30,7 @@ node dev/long-questions.mjs
 
 - `node --test` 在模拟宿主内检查项目边界、临时会话、脱敏、首句与中途召回、手动摘要、删除清理和设置变更。涉及日期时请分别在 `UTC`、`Asia/Shanghai`、`America/Los_Angeles` 时区运行。
 - `eval.mjs --check` 对照固定基线，检查多轮召回时机、误提示和误附摘要。用 `--errors` 定位具体轮次，用 `--review` 导出主模型对照评分表。详见[召回与打扰评测](docs/EVALUATION.zh-CN.md)。
+- `eval.mjs --check` 默认不会启动本机引擎，结果只代表经典模式。改动 `native/` 或排序逻辑时，还需按[引擎说明](native/README.md)构建引擎并运行 `node dev/eval.mjs <原生插件目录> --enhanced --check`。没有真实打分、引擎中途退出或误用经典结果都会失败。CI 会在每次提交和 PR 中执行同样的检查。
 - `continuity.mjs` 会在续聊排序、静默或摘要隔离不符合预期时返回失败。其余专项基准用于观察取舍。修改召回逻辑时请同时报告命中、误提示和误附摘要。
 - `recall-notes.json` 存放与虚构题目对应的固定样例。评测时不生成新摘要，也不调用外部模型。
 - 安装了 TypeScript 的开发机还可以运行 `tsc -p jsconfig.json`。可选的 QuickJS 宿主测试需要在本机备好对应版本的 Kettu 源码和开发依赖，运行 `node dev/host-check.mjs <Kettu 源码目录> [Kettu 依赖目录]`。
@@ -43,8 +45,31 @@ node dev/long-questions.mjs
 
 ## 维护者发布流程
 
-1. 在 `plugin/plugin.json` 核对版本和权限，保留内部名称 `threadtail`，以便 ZIP 用户原位更新。更新版本记录、插件中英文说明和商店信息。确认上游许可证齐全。首次公开时，核对 `author`、`repository` 和商店的 `homepage`，配置 Issues 和私密报告入口并验证反馈链接。
-2. 运行上面的检查，再运行 `python3 dev/package.py`。安装包和 SHA-256 校验文件位于 `dist/`。这个脚本只允许加入规定的插件文件。
-3. 从干净副本试装，核验默认选项、隐私提示、反馈入口和多语言展示。请对 `plugin/` 运行 Kettu 的 `marketplace_check`。
-4. 推送通过检查的提交并等待 GitHub Actions 通过。用与清单一致的 `vX.Y.Z` 标签发布 GitHub Release，单独附上安装 ZIP 和对应的 `.sha256` 文件。源码归档用于审阅。
-5. 在 Kettu 的「市场 → 发布」选择 GitHub 仓库中的 `plugin/` 文件夹，核对待上传的文件、发布者、可见性并提交审核。详见 [Kettu 发布指南](https://www.kettu.sh/zh-CN/docs/marketplace/publishing/)。自动检查不会创建 Release 或向 Kettu 提交版本。
+每次发布包含两个包，版本号分开管理：
+
+| 安装包 | 版本来源 | 当前候选 | 用途 |
+| --- | --- | --- | --- |
+| `threadtail-<版本>-native.zip` | `native/VERSION` | 2.0.0 | 商店上架，含 `native` 权限和四个平台的引擎链接 |
+| `threadtail-<版本>.zip` | `plugin/plugin.json` | 1.9.6 | 不含 `native` 权限的经典版，供不愿授权的用户手动安装 |
+
+Kettu 只按版本号判断新旧，两个包的内部名称又都是 `threadtail`。因此两者不能同号，经典版必须低于原生版，也不能沿用已经发布过的 1.9.5。`dev/release.mjs` 会检查这些条件。
+
+1. 核对两处版本号和权限，更新版本记录、插件中英文说明和商店信息，确认上游许可证齐全。保留内部名称 `threadtail`。
+2. 运行上面的离线检查，再用真实引擎运行 `--enhanced --check`。
+3. 推送通过检查的提交，等待 `Check ThreadTail` 通过。
+4. 推送标签 `v2.0.0`（即 `v` 加 `native/VERSION`），或手动运行 `Build On-Device Engine` 并勾选 `publish_release`。工作流会构建四个平台的引擎，组装并校验两个包，然后填充一份**草稿** Release。以下情况会直接停止，不改动已有文件：标签格式或版本不符，标签或草稿指向其他提交，Release 已经公开，草稿里有本次构建没有的附件。
+
+   同一提交可以重跑，例如上传中断之后。这时草稿里的同名附件会全部换成本次构建的文件，包内哈希与引擎保持一致。提交不同则一律拒绝，请先删除旧草稿。多余附件不会自动删除，请人工确认来源后移除，再重跑。
+5. 下载草稿中的文件，核对 `SHA256SUMS.txt`，并确认要提交给商店的包：
+
+   ```sh
+   node dev/release.mjs verify native threadtail-2.0.0-native.zip <引擎归档所在目录>
+   node dev/release.mjs verify classic threadtail-1.9.6.zip
+   ```
+
+6. 从干净环境试装两个包，核验默认选项、权限提示、反馈入口和多语言展示。在真实的 macOS 上确认首次启动与系统放行，CI 无法代替这一步。
+7. 公开草稿 Release。原生包的清单引用其中的引擎文件，公开之前 Kettu 无法下载。公开后不要替换其中任何文件，需要修改时请提高版本号。
+8. 在 Kettu 的「市场 → 发布」选择「文件夹或 .zip」，提交第 5 步验证过的 `threadtail-2.0.0-native.zip`，并在预览中确认版本为 **2.0.0**、权限包含 `native`、列出四个平台。**不要选择 GitHub 仓库中的 `plugin/` 文件夹**，那是经典版。提交前可对解压后的目录运行 Kettu 的 `marketplace_check`。详见 [Kettu 发布指南](https://www.kettu.sh/zh-CN/docs/marketplace/publishing/)。
+9. 在 Release 说明和反馈回复中提醒用户：拒绝新增的 `native` 权限会停在旧版，不会自动得到修复，需要改装经典版。
+
+工作流不会公开 Release，也不会向 Kettu 提交版本。macOS 引擎默认没有 Developer ID 签名和公证，首次启动会被系统拦截一次，发布说明中应如实写明。

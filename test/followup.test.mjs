@@ -340,3 +340,53 @@ test('mid-chat strong summary fallback requires title alignment, respects switch
   ]
   assert.equal(await next(load({ notes: tied }), '订单表用 Excel 打开中文全是问号，导出的文件又坏了？'), '')
 })
+
+test('a weak first guess can still be confirmed once after a reload, and only once', async () => {
+  const notes = [
+    note('csv', '导出 CSV 乱码', '订单表用 Excel 打开中文变问号，已加 UTF-8 BOM', { words: '表格中文全是问号, 订单表看不懂' }),
+    note('cache', 'Redis 缓存命中率下降', '商品详情键前缀不一致，已统一为 item:v3'),
+  ]
+  const reload = async (p) => load({ notes, state: await snapshot(p) })
+  let p = load({ notes })
+  assert.deepEqual(ids(await say(p, '客户说下载的表格里全是问号')), ['csv'])
+  await end(p)
+  p = await reload(p)
+  // Without a back-reference the pair still counts as shown.
+  assert.equal(await next(p, '导出 CSV 乱码'), '')
+  p = await reload(p)
+  assert.deepEqual(ids(await next(p, '说回之前的导出 CSV 乱码，那次具体怎么修的？')), ['csv'])
+  assert.equal(await next(p, '说回之前的导出 CSV 乱码'), '')
+  p = await reload(p)
+  assert.equal(await next(p, '说回之前的导出 CSV 乱码'), '', 'the confirmation is stored too')
+
+  // A strong hint, and any pair stored by an earlier version, never repeats by itself.
+  let strong = load({ notes })
+  assert.deepEqual(ids(await say(strong, '继续「导出 CSV 乱码」')), ['csv'])
+  await end(strong)
+  strong = await reload(strong)
+  assert.equal(await next(strong, '说回之前的导出 CSV 乱码'), '')
+  assert.equal(await next(load({ notes, state: { links: [['active', 'csv']] } }), '说回之前的导出 CSV 乱码'), '')
+})
+
+test('weak pairs share the limit and the cleanup of all other pairs', async () => {
+  const notes = [note('csv', '导出 CSV 乱码', '订单表用 Excel 打开中文变问号，已加 UTF-8 BOM', { words: '表格中文全是问号, 订单表看不懂' }), db]
+  const old = Array.from({ length: 1500 }, (_, i) => ['chat-' + i, 'csv', 'weak'])
+  const full = load({ notes, state: { links: old } })
+  await say(full, '客户说下载的表格里全是问号')
+  const { links } = await snapshot(full)
+  assert.equal(links.length, 1500)
+  assert.equal(links[0][0], 'chat-1')
+  assert.deepEqual(links.at(-1).slice(0, 2), ['active', 'csv'])
+  for (const row of ['active', 'csv']) {
+    const p = load({ notes })
+    await say(p, '客户说下载的表格里全是问号')
+    assert.equal((await snapshot(p)).links.length, 1)
+    await p.hook('view.action', { view: 'home', action: 'forget', row, locale: 'en' })
+    assert.deepEqual((await snapshot(p)).links, [], row)
+  }
+  // Excluding the receiving chat drops its pair as well.
+  const p = load({ notes })
+  await say(p, '客户说下载的表格里全是问号')
+  await next(p, '[临时] 不记了')
+  assert.deepEqual((await snapshot(p)).links, [])
+})

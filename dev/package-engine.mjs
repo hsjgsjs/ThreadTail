@@ -3,6 +3,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { CLASSIC_VERSION, NATIVE_VERSION, checkVersions } from './release.mjs'
 
 const root = resolve(import.meta.dirname, '..')
 const read = (name) => readFileSync(join(root, name), 'utf8')
@@ -35,6 +36,7 @@ export function runTargetFor(platform) {
 /**
  * Build the combined manifest + QuickJS script for a native-enabled plugin.
  * Pass `programs` for multi-platform release builds, or omit to build a local folder manifest for (platform, arch).
+ * Its version comes from native/VERSION. The one in plugin/plugin.json belongs to the classic package.
  */
 export function localPlugin({
   platform = process.platform,
@@ -42,10 +44,11 @@ export function localPlugin({
   archive = platform === 'win32' ? 'threadtail-rank.zip' : 'threadtail-rank.tar.gz',
   programs = null,
   trialTitle = false,
-  version = null,
+  version = NATIVE_VERSION,
 } = {}) {
   const manifest = JSON.parse(read('plugin/plugin.json'))
-  if (version) manifest.version = version
+  checkVersions(manifest.version, version)
+  manifest.version = version
   const config = manifest.extensions['sh.kettu']
   const index = config.settings.findIndex((s) => s.key === 'semantic')
   if (index < 0 || config.native || config.settings.some((s) => s.key === setting.key)) {
@@ -80,9 +83,10 @@ export function localPlugin({
   return { manifest, source }
 }
 
-function validateReleasePrograms(programs, repository) {
+function validateReleasePrograms(programs, repository, version) {
   if (!Array.isArray(programs) || programs.length === 0) throw Error('programs.json must be a non-empty array')
-  const prefix = `${repository}/releases/download/`
+  // A release is never changed afterwards, so its engines have to be those of the same version.
+  const prefix = `${repository}/releases/download/v${version}/`
   const seen = new Set()
   for (const p of programs) {
     if (!['linux', 'darwin', 'win32'].includes(p.platform)) throw Error(`Invalid platform: ${p.platform}`)
@@ -147,7 +151,7 @@ Each platform archive contains LICENSE.bge, LICENSE.json, LICENSE.onnxruntime an
         ],
         [
           '- **Permissions:**',
-          '- **Permissions & platforms:** Requests native execution permission for the optional on-device engine (Linux x64/arm64, Apple Silicon macOS 14+, Windows x64; Intel Mac uses classic mode). Off until enabled; makes no network requests, writes no disk index, and stops on idle (5 min) or cleanup. On macOS, first launch may require allowing the app once in System Settings › Privacy & Security. Local notes are stored in plain text.',
+          `- **Permissions & platforms:** Requests native execution permission for the optional on-device engine (Linux x64/arm64, Apple Silicon macOS 14+, Windows x64; Intel Mac uses classic mode). Off until enabled; makes no network requests, writes no disk index, and stops on idle (5 min) or cleanup. On macOS, first launch may require allowing the app once in System Settings › Privacy & Security. Prefer not to grant it? Declining keeps your current version without its fixes; install the classic \`threadtail-${CLASSIC_VERSION}.zip\` from GitHub Releases instead. Local notes are stored in plain text.`,
         ],
       ],
     ],
@@ -160,7 +164,7 @@ Each platform archive contains LICENSE.bge, LICENSE.json, LICENSE.onnxruntime an
         ],
         [
           '- **权限边界**',
-          '- **权限与平台**：原生增强包安装时需授予原生程序权限，仅在手动开启增强模式时启动，不联网、不落盘索引，空闲 5 分钟或清理记录后立即退出释放内存。支持 Linux (x64/arm64)、Apple Silicon macOS 14+ 与 Windows (x64)，Intel Mac 自动用原版模式；macOS 首次启用若遇系统拦截，在「系统设置 › 隐私与安全性」放行一次后重试即可。本机笔记明文存放，随时可清除。',
+          `- **权限与平台**：原生增强包安装时需授予原生程序权限，仅在手动开启增强模式时启动，不联网、不落盘索引，空闲 5 分钟或清理记录后立即退出释放内存。支持 Linux (x64/arm64)、Apple Silicon macOS 14+ 与 Windows (x64)，Intel Mac 自动用原版模式；macOS 首次启用若遇系统拦截，在「系统设置 › 隐私与安全性」放行一次后重试即可。不想授予该权限时，拒绝更新会停在旧版、得不到修复，可从 GitHub Releases 改装经典版 \`threadtail-${CLASSIC_VERSION}.zip\`。本机笔记明文存放，随时可清除。`,
         ],
       ],
     ],
@@ -181,13 +185,13 @@ function main() {
   const force = args.includes('--force')
   const trialTitle = args.includes('--trial-title')
   const vIdx = args.indexOf('--version')
-  const version = vIdx >= 0 ? args[vIdx + 1] : null
+  const version = vIdx >= 0 ? args[vIdx + 1] : NATIVE_VERSION
   const clean = args.filter((a, i) => a !== '--force' && a !== '--trial-title' && (vIdx < 0 || (i !== vIdx && i !== vIdx + 1)))
 
   if (clean[0] === '--release' && clean.length === 3) {
     const programs = JSON.parse(readFileSync(clean[1], 'utf8'))
     const baseManifest = JSON.parse(read('plugin/plugin.json'))
-    validateReleasePrograms(programs, baseManifest.repository)
+    validateReleasePrograms(programs, baseManifest.repository, version)
     const built = localPlugin({ programs, trialTitle, version })
     writeFolder(clean[2], { ...built, force })
     return

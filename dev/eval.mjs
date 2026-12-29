@@ -7,10 +7,12 @@ import { parseArgs } from 'node:util'
 import { loadPlugin } from '../vendor/plugin-api/testing.mjs'
 import { NOW } from './recall-data.mjs'
 import { suites } from './eval/scenarios.mjs'
-import { compare, gates, metrics, scoreTurn } from './eval/score.mjs'
+import { compare, compareEnhanced, gates, metrics, scoreTurn } from './eval/score.mjs'
 import { preferences, printPreferences } from './eval/preferences.mjs'
 import { blindSelection, printBlindSelection } from './eval/blind.mjs'
 import { reviewForm, scoreReview } from './eval/review.mjs'
+import { mixed } from './eval/mixed.mjs'
+import { drift, leader, printQuality } from './eval/quality.mjs'
 
 // Keep timestamp text in exported review prompts identical across developer machines.
 process.env.TZ = 'UTC'
@@ -20,34 +22,74 @@ const { values, positionals } = parseArgs({
     check: { type: 'boolean' }, errors: { type: 'boolean' },
     json: { type: 'boolean' }, snapshot: { type: 'boolean' },
     review: { type: 'boolean' }, ratings: { type: 'string' },
+    enhanced: { type: 'boolean' }, engine: { type: 'string' }, quality: { type: 'boolean' }, record: { type: 'boolean' },
   },
 })
 const standalone = [values.snapshot, values.review, values.ratings].filter(Boolean)
 const calibration = [values.preferences, values.blind].filter(Boolean)
 assert.ok(positionals.length <= 1 && [values.errors, values.json, ...standalone].filter(Boolean).length <= 1 &&
   !(values.check && standalone.length) && calibration.length <= 1 &&
-  !(calibration.length && (values.check || standalone.length || values.errors)),
-  'Usage: node dev/eval.mjs [plugin folder] [--blind [--json] | --preferences [--json] | --check [--errors | --json] | --snapshot | --review | --ratings file]')
+  !(calibration.length && (values.check || standalone.length || values.errors || values.enhanced)) &&
+  !(values.enhanced && (values.review || values.ratings || !positionals.length)) && !(values.engine && !values.enhanced) &&
+  !(values.record && !(values.quality && values.enhanced)) && !(values.quality && (values.check || values.errors || values.json || standalone.length || calibration.length)),
+  'Usage: node dev/eval.mjs <native plugin folder> --enhanced [--engine archive] [--quality [--record] | [--check] [--errors | --json | --snapshot]]\n' +
+  '       node dev/eval.mjs [plugin folder] [--quality | --blind [--json] | --preferences [--json] | --check [--errors | --json] | --snapshot | --review | --ratings file]')
 const folder = path.resolve(positionals[0] ?? path.join(import.meta.dirname, '../plugin'))
 const base = { projectKey: 'shop', origin: 'user', state: 'ready', lastTurn: null }
+// The optional engine only takes part with --enhanced. Everything else measures the classic matching.
+const engine = values.enhanced ? await (await import('./eval/engine.mjs')).openEngine(folder, values.engine) : null
+const mode = engine ? { settings: { localModel: 'on' }, options: engine.hooks } : { settings: {}, options: {} }
 const ended = endedAt => ({ endedAt, outcome: 'completed', durationMs: 1000, changedFiles: null })
+
+// As in Kettu, a new chat starts the worker before its first message. Without this the first message
+// would be answered by the classic matching, and the evaluation would measure that instead.
+async function warm(plugin, session) {
+  if (!engine) return
+  await plugin.emit('session.created', { session })
+  assert.ok(plugin.native.running, 'The plugin did not start its engine')
+}
+
+/** One set of single first messages, with the engine or without. */
+async function ask({ notes, queries }, enhanced) {
+  const rows = []
+  for (const q of queries) {
+    const session = { ...base, id: 'q', title: null }
+    const plugin = loadPlugin(folder, {
+      now: NOW, settings: { keepDays: 30, keepCount: 100, localModel: enhanced ? 'on' : 'off' }, ...(enhanced ? engine.hooks : {}),
+      storage: { state: { projects: { shop: 'shop' }, notes: Object.fromEntries(notes.map(n => [n.id, n])) } },
+      sessions: notes.map(({ id, title }) => ({ ...base, id, title })),
+      sessionsRead: () => { throw Error('unexpected history access') }, modelsAsk: () => { throw Error('unexpected model request') },
+    })
+    if (enhanced) await warm(plugin, session)
+    const before = engine?.used.requests
+    const result = await plugin.hook('session.beforeSend', { sessionId: 'q', session, text: q.text })
+    engine?.check()
+    const { ids, details } = scoreTurn({ ...q, key: q.text }, result?.attach?.[0]?.text ?? '', notes, new Set())
+    rows.push({ ...q, ids, details, ...(enhanced ? { asked: engine.used.requests > before } : {}) })
+  }
+  return rows
+}
 
 async function replay({ name, notes, settings }, chat) {
   const current = { ...base, id: 'q', title: null, lastTurn: chat.later ? ended(NOW - 10_000) : null }
   let reads = 0
   const plugin = loadPlugin(folder, {
-    now: NOW, settings,
+    now: NOW, settings: { ...settings, ...mode.settings }, ...mode.options,
     storage: { state: { projects: { shop: 'shop' }, notes: Object.fromEntries(notes.map(n => [n.id, n])) } },
     sessions: [...notes.map(({ id, title }) => ({ ...base, id, title })), current],
     sessionsRead: () => { reads++; throw Error('unexpected history access') },
     modelsAsk: () => { throw Error('unexpected model request') },
   })
+  await warm(plugin, current)
   const turns = [], seen = new Set()
   for (const [i, turn] of chat.turns.entries()) {
     const key = [name, chat.id, i + 1].join('/')
+    const before = engine?.used.requests
     const result = await plugin.hook('session.beforeSend', { sessionId: current.id, session: current, text: turn.text })
+    engine?.check()
     const hint = (result?.attach ?? []).map(a => a.text).join('\n')
-    turns.push(scoreTurn({ ...turn, key, suite: name, chat: chat.id, later: !!current.lastTurn }, hint, notes, seen))
+    turns.push({ ...scoreTurn({ ...turn, key, suite: name, chat: chat.id, later: !!current.lastTurn }, hint, notes, seen),
+      ...(engine ? { scored: engine.used.requests > before } : {}) })
     if (i + 1 < chat.turns.length) {
       await plugin.advance(1000)
       current.title ??= turn.text.slice(0, 32)
@@ -61,7 +103,36 @@ async function replay({ name, notes, settings }, chat) {
   return turns
 }
 
-if (calibration.length) {
+if (values.quality) {
+  let failed = values.record ? 0 : printQuality(await ask(mixed, false), false)
+  if (engine) {
+    const cold = await import('./eval/cold-chats.mjs')
+    // The engine's own opinion, whatever the plugin made of it.
+    const measure = async ({ notes }, texts) => {
+      const docs = notes.map(n => [n.title, n.summary, n.words].filter(Boolean).join(' '))
+      return Object.fromEntries(await texts.reduce(async (all, q) => [...await all, [q, (await engine.score({ q, docs })).map(x => Math.round(x * 1000))]], Promise.resolve([])))
+    }
+    const scores = { cold: await measure(cold, cold.PROBES.map(q => q.text)), mixed: await measure(mixed, mixed.queries.map(q => q.text)) }
+    if (values.record) {
+      console.log('{\n' + Object.entries(scores).map(([name, set]) => `  ${JSON.stringify(name)}: {\n` +
+        Object.entries(set).map(([text, row]) => `    ${JSON.stringify(text)}: ${JSON.stringify(row)}`).join(',\n') + '\n  }').join(',\n') + '\n}')
+    } else {
+      const rows = await ask(mixed, true)
+      for (const row of rows) row.top = leader(mixed.notes, scores.mixed[row.text].map(x => x / 1000))
+      failed += printQuality(rows, true)
+      console.log('\n冷开场 · 真实打分，模拟时钟')
+      const { failures, lines } = await cold.checkColdChats(options => loadPlugin(folder, options), (q, docs) => engine.score({ q, docs }))
+      engine.check()
+      // The unit tests answer with recorded scores. They are worth something only as long as those are true.
+      failures.push(...drift(JSON.parse(readFileSync(new URL('./eval/recorded.json', import.meta.url), 'utf8')), scores))
+      for (const line of lines) console.log('  ' + line)
+      for (const failure of failures) console.error('  失败  ' + failure)
+      failed += failures.length
+    }
+  }
+  if (!values.record) console.log(failed ? `\n${failed} 项失败` : '\n全部通过')
+  if (failed) process.exitCode = 1
+} else if (calibration.length) {
   const rows = await (values.blind ? blindSelection : preferences)(replay)
   if (values.json) console.log(JSON.stringify(rows, null, 2))
   else if (values.blind) printBlindSelection(rows)
@@ -87,14 +158,24 @@ if (calibration.length) {
     }])),
     failures: gates(turns),
   }
-  const diff = values.check
-    ? compare(JSON.parse(readFileSync(new URL('./eval/baseline.json', import.meta.url), 'utf8')), snapshot)
-    : null
+  let sets = null
+  if (engine) {
+    const { loadSets, tally } = await import('./eval/sets.mjs')
+    sets = []
+    for (const set of loadSets()) sets.push({ name: set.name, classic: await ask(set, false), enhanced: await ask(set, true) })
+    snapshot.scored = turns.filter(t => t.scored).map(t => t.key)
+    snapshot.sets = Object.fromEntries(sets.map(s => [s.name, { classic: tally(s.classic), enhanced: tally(s.enhanced) }]))
+    assert.ok(snapshot.scored.length && engine.used.pairs, 'No question reached the engine')
+  }
+  const baseline = name => JSON.parse(readFileSync(new URL('./eval/' + name, import.meta.url), 'utf8'))
+  const diff = !values.check ? null
+    : engine ? compareEnhanced(baseline('baseline-enhanced.json'), snapshot, baseline('baseline.json'))
+      : compare(baseline('baseline.json'), snapshot)
 
   if (values.review) console.log(JSON.stringify(reviewForm(turns), null, 2))
   else if (values.ratings) console.log(JSON.stringify(scoreReview(JSON.parse(readFileSync(values.ratings, 'utf8')), turns), null, 2))
   else if (values.snapshot) console.log(JSON.stringify(snapshot, null, 2))
-  else if (values.json) console.log(JSON.stringify({ summary, turns, diff }, null, 2))
+  else if (values.json) console.log(JSON.stringify({ summary, turns, ...(sets ? { sets } : {}), diff }, null, 2))
   else {
     for (const [name, s] of Object.entries(summary)) {
       console.log('\n' + name + ' · ' + s.turns + ' 轮')
@@ -117,6 +198,21 @@ if (calibration.length) {
           '摘要', t.details.join(',') || '-', t.errors.join(','), t.missedAfterHint ? '曾提示目标' : '')
       }
     }
+    if (sets) {
+      console.log('\n真实引擎打分 ' + engine.used.requests + ' 次、' + engine.used.pairs + ' 条笔记，其中以上对话 ' + snapshot.scored.length + ' 轮')
+      console.log('\n独立首句题集（经典 → 增强）')
+      for (const [name, { classic: c, enhanced: e }] of Object.entries(snapshot.sets)) {
+        console.log('  ' + name + '  命中 ' + c.hits + ' → ' + e.hits + '/' + c.wanted + '，仅目标 ' + c.clean + ' → ' + e.clean +
+          '，只给错的 ' + c.wrong + ' → ' + e.wrong + '，误提示 ' + c.noise + ' → ' + e.noise + '/' + c.quiet +
+          '，附对摘要 ' + c.rightSummary + ' → ' + e.rightSummary + (e.due ? '（应附 ' + (c.due - c.lost.length) + ' → ' + (e.due - e.lost.length) + '/' + e.due + '）' : '') +
+          '，误附摘要 ' + c.wrongSummary + ' → ' + e.wrongSummary)
+      }
+      if (values.errors) for (const s of sets) {
+        for (const r of s.enhanced.filter(r => r.target ? !r.ids.includes(r.target) : r.ids.length)) {
+          console.log(s.name, r.kind, r.text, '预期', r.target ?? '静默', '得到', r.ids.join(',') || '静默')
+        }
+      }
+    }
     if (diff) {
       console.log('\n相对基线，消除 ' + diff.fixed.length + ' 项，新增 ' + diff.regressions.length + ' 项')
       for (const { label, metric, old, value } of diff.changes) console.log(label, metric, old, '→', value)
@@ -125,3 +221,4 @@ if (calibration.length) {
   }
   if (diff?.regressions.length) process.exitCode = 1
 }
+await engine?.close()

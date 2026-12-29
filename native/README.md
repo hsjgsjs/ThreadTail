@@ -11,19 +11,26 @@ Cross-platform C++17 CPU semantic worker (`bge-small-zh-v1.5` INT8 + ONNX Runtim
 
 - **Off by default (`0` extra RAM, `0` native calls)**: New users choose once on ThreadTail's home page between **Local semantic enhancement (~51 MiB RAM while active)** and **Classic lightweight mode (0 extra RAM)**, and can switch anytime with one click.
 - **In-memory LRU cache only**: Keeps at most 256 recent note vectors (~1–1.5 MiB worst case including text keys) in process RAM while active. Zero disk index, zero network requests, core dumps disabled (`RLIMIT_CORE=0` on Unix).
-- **Immediate cleanup on privacy actions**: Stops the worker process immediately (wiping its RAM cache) when turned off, switched to literal-only mode, after 5 minutes of inactivity, or when the user forgets notes, clears summaries/notes, or unchecks a project.
-- **Settings & redaction respected**: Queries are redacted before truncation and focus extraction. Only Chinese first-turn queries and permitted note fields (`attachSummary` / `matchKeywords` / `summarize`) are scored. English-only queries stay on literal matching. No session IDs, project names, or secrets are sent to the worker.
+- **Cleanup clears memory or ends the process**: The worker is stopped, and its RAM cache with it, when turned off, switched to literal-only mode, after 5 minutes of inactivity, when the user forgets notes, clears summaries/notes, or unchecks a project, and when summaries or keywords are switched off. The same happens when ThreadTail finds a chat deleted, moved to another project or no longer the user's, and when notes expire or multiple notes are pruned at once. When a new chat merely rolls one oldest note over the per-project count limit (with settings unchanged since start), a worker that supports targeted eviction drops and wipes that text in place and confirms the remaining cache count; any mismatch, timeout, or older worker falls back to stopping the process. The next new chat starts a new worker, whose vectors are computed again. A temporary read error in Kettu removes nothing.
+- **Started by hand**: A worker that the user starts on Kettu's page of the plugin is taken over once it is ready, released when idle like any other, and stopped at once where the current settings do not allow it.
+- **Settings & redaction respected**: Queries are redacted before truncation and focus extraction. Only Chinese first-turn queries with at least three meaningful characters and permitted note fields (`attachSummary` / `matchKeywords` / `summarize`) are scored. English-only queries stay on literal matching. No session IDs, project names, or secrets are sent to the worker.
 - **Headless compatible**: Declares `"headless": true` so the pure-CPU worker works on both desktop Kettu and headless daemon hosts.
 
 ## Local Build (Current Platform)
+
+`bash dev/fetch-engine-inputs.sh <inputs-dir>` downloads the pinned inputs and checks their hashes.
 
 Requires Node.js 22, Python 3.12 (`onnxruntime==1.24.3`, `tokenizers==0.21.4`), and a C++17 compiler (`g++` on Linux, `clang++` on macOS, MSVC `cl` on Windows). Upstream inputs are SHA-256 pinned in [inputs.sha256](inputs.sha256).
 
 ```bash
 python3 dev/build-engine.py <inputs-dir> <output-archive>
 node dev/package-engine.mjs --local <output-archive> dist/threadtail-v2-local
+node dev/eval.mjs dist/threadtail-v2-local --enhanced --check
+node dev/check-engine.mjs <Kettu checkout> dist/threadtail-v2-local   # optional, with Kettu's own host code
 ```
+
+`--enhanced` compares real scores with `dev/eval/baseline-enhanced.json` and fails when a question that needs the engine is answered without it. Without the flag, `eval.mjs` measures the classic matching only.
 
 ## Multi-Platform Release Build
 
-Use `.github/workflows/build-engine.yml` to compile, verify (96/96 WordPiece parity, cached batch parity, Linux GLIBC ceiling, macOS post-tar `codesign --verify --deep --strict`), attest (`actions/attest-build-provenance`), and package all 4 platform archives + `programs.json` for Kettu Marketplace release. For public macOS distribution without Gatekeeper prompts, configure Apple Developer ID signing and notarization secrets in repository settings.
+The version comes from [VERSION](VERSION), and the release tag must be `v` plus that version. Use `.github/workflows/build-engine.yml` to compile, verify (96/96 WordPiece parity, cached batch parity, Linux GLIBC ceiling, macOS post-tar `codesign --verify --deep --strict`), attest (`actions/attest-build-provenance`), and package all 4 platform archives + `programs.json` for Kettu Marketplace release. The draft release is bound to the commit of the run and also holds the classic package without the `native` permission. Submit the verified `-native.zip` to the Marketplace, never the repository's `plugin/` folder, which is the classic package. See the [release steps](../CONTRIBUTING.md#维护者发布流程). For public macOS distribution without Gatekeeper prompts, configure Apple Developer ID signing and notarization secrets in repository settings.

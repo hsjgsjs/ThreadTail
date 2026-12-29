@@ -1568,10 +1568,11 @@ test('non-contiguous pairs do not become a four-character phrase', async () => {
 
 test('summary and keyword use can be switched off independently', async () => {
   const notes = [{ ...LOGIN, words: '支付回调' }]
-  const settings = { onlyRelated: true, attachSummary: false }
-  const result = await first(load(notes, { settings }), '支付回调')
+  const result = await first(load(notes, { settings: { adaptive: true, attachSummary: false } }), '支付回调')
   assert.doesNotMatch(result.attach[0].text, /Redis|支付回调/)
-  assert.equal(await first(load(notes, { settings: { onlyRelated: true, matchKeywords: false } }), '支付回调'), undefined)
+  assert.equal(await first(load(notes, { settings: { adaptive: true, matchKeywords: false } }), '支付回调'), undefined)
+  // A generated keyword is never a clear literal match, whatever its length.
+  assert.equal(await first(load(notes, STRICT), '支付回调'), undefined)
   assert.equal((await first(load(notes, { settings: { onlyRelated: true, matchKeywords: false } }), '登录接口')).attach.length, 1)
 })
 
@@ -1930,7 +1931,8 @@ test('one incidental character or generic pair cannot win on its own', async () 
 
 test('two isolated pairs in generated text alone never disclose details or erase the cached summary', async () => {
   const bus = note('bus', '公交卡余额退还', '异地离开前可以在指定服务网点办理销卡。')
-  for (const options of [smart, STRICT, { settings: { adaptive: true, semantic: false } }]) {
+  assert.equal(await first(load([bus], STRICT), '异地办理身份证需要什么'), undefined)
+  for (const options of [smart, { settings: { adaptive: true, semantic: false } }]) {
     const p = load([bus], options)
     const hint = (await first(p, '异地办理身份证需要什么')).attach[0].text
     assert.match(hint, /id: bus/)
@@ -1961,12 +1963,55 @@ test('stray words in a long question bring no old chat, unless the user refers b
 
 test('a match by generated keywords alone keeps the ID but claims nothing and shares no summary', async () => {
   const notes = [note('perm', '后台权限模型', '按角色控制菜单，设计了三张表。', { words: '安全审核, 底层工具, 财务页面' }), ...mixedTopics]
-  for (const options of [smart, STRICT]) {
-    const hint = await reviewHint(notes, '安全审核 底层工具', options)
-    assert.match(hint, /id: perm/)
-    assert.match(hint, /未必有关/)
-    assert.doesNotMatch(hint, /可能直接相关|三张表/)
+  const hint = await reviewHint(notes, '安全审核 底层工具')
+  assert.match(hint, /id: perm/)
+  assert.match(hint, /未必有关/)
+  assert.doesNotMatch(hint, /可能直接相关|三张表/)
+})
+
+test('two short scraps of a summary keep the pointer but share no details', async () => {
+  const rate = note('rate', '多币种报价误差', '汇率每天只更新一次，准备改为每小时刷新。')
+  const notes = [rate, ...mixedTopics]
+  for (const q of ['巡检脚本改成每小时跑一次', '每小时提醒我喝一次水']) {
+    const hint = await reviewHint(notes, q)
+    assert.doesNotMatch(hint, /可能直接相关|汇率/, q)
+    assert.equal(await reviewHint(notes, q, STRICT), '', q)
   }
+  // In a long question the pointer stays as well. Only the claim and the details go.
+  const cart = note('cart', '购物车状态丢失', '存进本地，登录后再合并。')
+  const long = await reviewHint([cart, ...mixedTopics], '有人说没登录的时候加进去的东西，登录以后就不见了，按理说应该把本机保存的和账号那边的合并起来才对，帮我看看')
+  assert.match(long, /id: cart/)
+  assert.doesNotMatch(long, /可能直接相关|存进本地/)
+  // Keywords that are never shown do not make up for it either.
+  const more = [{ ...rate, words: '巡检脚本, 定时任务' }, ...mixedTopics]
+  assert.doesNotMatch(await reviewHint(more, '巡检脚本改成每小时跑一次'), /可能直接相关|汇率/)
+  // A phrase, a technical name, three separate points or the title are still enough.
+  const cards = note('cards', '报价误差', '外币换算改用整数，汇率在 Redis 缓存十分钟，下午刷新。')
+  for (const q of ['外币换算为什么还是差一点', 'Redis 里的汇率多久更新', '下午的汇率缓存没有刷新', '报价误差又出现了，汇率不对']) {
+    assert.match(await reviewHint([cards, ...mixedTopics], q), /整数/, q)
+  }
+})
+
+test('strict mode leaves out matches that rest on keywords or stray pairs, never clear references', async () => {
+  const perm = note('perm', '后台权限模型', '按角色控制菜单，设计了三张表。', { words: '安全审核, 底层工具, 财务页面' })
+  const notes = [perm, ...mixedTopics]
+  for (const q of ['安全审核 底层工具', '[回忆] 安全审核 底层工具', '继续安全审核 底层工具', '财务页面']) {
+    assert.equal(await reviewHint(notes, q, STRICT), '', q)
+  }
+  // Titles, two separate points of a visible text, dates and plain continuations still work.
+  for (const q of ['后台权限模型要不要拆', '继续「后台权限模型」', '继续后台权限模型', '[回忆] 后台权限模型']) {
+    assert.match(await reviewHint(notes, q, STRICT), /id: perm/, q)
+  }
+  assert.match(await reviewHint(notes, '角色控制菜单怎么改', STRICT), /id: perm/)
+  const dated = [note('perm', perm.title, perm.summary, { at: NOW - DAY }), note('today', '首页改版', '', { at: NOW - 60 * MINUTE })]
+  assert.match(await reviewHint(dated, '继续昨天的会话', STRICT), /id: perm/)
+  assert.match(await reviewHint(dated, '[回忆] 昨天', STRICT), /id: perm/)
+  assert.match(await reviewHint(dated, '继续', STRICT), /id: today/)
+  // Beside a clear match, one that is not is left out in every mode.
+  const both = [perm, note('audit', '安全审核流程', '底层工具需要两人复核。')]
+  const hint = await reviewHint(both, '安全审核 底层工具', STRICT)
+  assert.match(hint, /id: audit/)
+  assert.doesNotMatch(hint, /id: perm/)
 })
 
 test('hints ask to name a chat that was used and stay brief around the rows', async () => {
@@ -2257,6 +2302,77 @@ test('a lone key label hides generated values without hiding ordinary key names'
   for (const text of plain) assert.ok((await asked(text)).prompt.includes(text + ' 之后的说明'), text)
 })
 
+test('a key with early slashes or dots is hidden everywhere, however it is spaced', async () => {
+  // Invented values. The second one has the shape of a cloud secret, a single digit and no padding.
+  // The later ones fall into parts that look harmless one by one.
+  const values = ['a1b2/efgHijkLlMNop23qr45+6789AB=', 'wQalrXUtnFOMI/K7MQENG/bPxVfiCYSAMPLEVALUE', 'x7k2m.p9q4r.t8w1zQ3',
+    'ab12/CD34/ef56/gh78/ij90', 'abcdefgh/1234567890123456', '12345678/abcdefghij1234', 'mora12/teli34/vuna56', 'abcd/efgh/ijkl/mno1==']
+  const part = /a1b2|efgHijk|MNop23|wQalr|K7MQENG|bPxVf|x7k2m|p9q4r|ab12|CD34|gh78|abcdefg|12345678|mora12|vuna56|ijkl/
+  const prefixes = ['key: ', 'KEY=', 'key：', 'key是', 'key ', 'key:      ', 'key     ', 'key   :\t\t\t\t', 'key:\n\n\n\n\n', '密钥\n', 'access_key=', 'key：“']
+  for (const [i, text] of [...prefixes.map((prefix, i) => prefix + values[i % values.length]), ...values.map(v => 'key: ' + v)].entries()) {
+    const prefix = text
+    const n = idleNote()
+    const p = load([n], { settings: { adaptive: true }, sessions: [session(n.id, '更换 ' + text)],
+      turns: { a: [turn(1, text + ' 之后的说明 ' + LONG, '已换成 ' + text + '。' + LONG)] },
+      modelsAsk: () => '更换 ' + text + '\nKeywords: ' + text })
+    await p.advance(10 * MINUTE)
+    assert.match(p.questions[0].prompt, /\*\*\*.* 之后的说明/, JSON.stringify(prefix))
+    assert.doesNotMatch(p.questions[0].prompt + JSON.stringify([...p.storage]), part, JSON.stringify(prefix))
+    const hint = (await first(p, '继续')).attach[0].text
+    assert.doesNotMatch(hint, part, JSON.stringify(prefix))
+  }
+  // Notes saved by an earlier version are cleaned on load, before anything is attached or stored again.
+  for (const value of values) {
+    const p = load([note('db', '更换key：' + value, 'key: ' + value, { words: 'KEY=' + value })], smart)
+    assert.doesNotMatch((await first(p, '继续')).attach[0].text, part)
+    await p.emit('session.renamed', { session: session('db', '密钥 ' + value), previous: null })
+    assert.doesNotMatch(JSON.stringify([...p.storage]), part)
+  }
+  // Signs that are dropped from a title, and the length limit, must not free part of a value.
+  for (const title of ['key: <' + values[0] + '>', 'key：「' + values[0] + '」', '很长的标题'.repeat(6) + ' key: [' + values[1] + ']']) {
+    const p = load([note('t', '旧标题')], smart)
+    await p.emit('session.renamed', { session: session('t', title), previous: null })
+    assert.doesNotMatch(kept(p).t.title, part, title)
+  }
+})
+
+test('random values cut into parts of any size hardly ever pass for a name', async () => {
+  // A fixed sequence, so that the share stays the same. A few always spell something by chance.
+  let seed = 11
+  const draw = (/** @type {number} */ n) => { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return Math.floor(seed / 0x80000000 * n) }
+  const p = load([note('t', '旧标题')], smart)
+  let kept = 0, total = 0
+  for (const signs of ['0123456789abcdef', 'abcdefghijklmnopqrstuvwxyz0123456789', 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567', 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789']) {
+    for (let i = 0; i < 100; i++) {
+      const size = 4 + i % 6
+      let value = ''
+      while (value.length < 24) value += (value ? '/.-_'[i % 4] : '') + Array.from({ length: size }, () => signs[draw(signs.length)]).join('')
+      if (!/\d/.test(value) || !/[a-z]/i.test(value)) continue
+      total++
+      await p.emit('session.renamed', { session: session('t', 'key: ' + value), previous: null })
+      if (!/^key: \*\*\*$/.test(p.storage.get('state').notes.t.title)) kept++
+    }
+  }
+  assert.ok(total > 380 && kept <= total * 0.02, kept + ' of ' + total)
+})
+
+test('paths, domains, versions and dotted names after a key label stay readable', async () => {
+  const plain = ['key: src/components/Button2/index.tsx', 'key: config.v2.production.settings', 'key: docs/2026-12-28/report-v2.md',
+    'key is api.example2.com/v1/users', 'key: i18n.home.title2.text', 'key: apis/apps/v1beta2/deployments', 'key: src/utils/Base64Encoder.ts',
+    'key: uploads/2026/12/photo-0042.png', 'key src/components/v2/index.ts', 'key 1.40.2.release.notes', 'key:    src/modules/UserProfileCard/Header2.tsx',
+    'key: packages/plugin-api/v0.1.109/index.d.ts', 'key: logs/20261228143055/report.json', 'key: src/auth/oauth2callback/index.ts',
+    'key component-library-v2-migration', 'key: 2026-12-28/2026-12-29', 'key: api/port5432/config']
+  const n = idleNote()
+  const p = load([n], { turns: { a: [turn(1, LONG, plain.join('。'))] }, modelsAsk: () => '摘要' })
+  await p.advance(10 * MINUTE)
+  for (const text of plain.slice(0, 5)) assert.ok(p.questions[0].prompt.includes(text), text)
+  for (const text of plain) {
+    const q = load([note('t', '旧标题')], smart)
+    await q.emit('session.renamed', { session: session('t', text), previous: null })
+    assert.doesNotMatch(kept(q).t.title, /\*\*\*/, text)
+  }
+})
+
 test('ambiguous paragraphs after a tool and compacted tool output stay out of the prompt', async () => {
   const steps = '[Run bash: sample]\nFIRST_BLOCK\n\nINTERNAL_FIELD=SECOND_BLOCK\n\nTHIRD_BLOCK'
   const p = load([idleNote()], { turns: { a: [turn(1, LONG, steps), turn(2, '/compact', steps)] }, modelsAsk: () => '摘要' })
@@ -2354,7 +2470,8 @@ test('previously saved summaries and keywords pass through new redaction before 
 test('redaction stays fast over long blank runs', async () => {
   const n = idleNote()
   const blank = ' '.repeat(100_000) + '\n'.repeat(100_000)
-  const p = load([n], { turns: { a: [turn(1, 'token' + blank + LONG, 'key' + blank + LONG)] }, modelsAsk: () => '摘要' })
+  const near = ('key:' + ' '.repeat(1000)).repeat(100) + 'key: ' + 'aB'.repeat(50_000) + ' key: ' + 'Abc'.repeat(30_000) + '1!'
+  const p = load([n], { turns: { a: [turn(1, 'token' + blank + near + LONG, 'key' + blank + 'key:' + blank + LONG)] }, modelsAsk: () => '摘要' })
   const started = performance.now()
   await p.advance(10 * MINUTE)
   // Quadratic matching took over half a minute here. The bound is loose for slow machines.

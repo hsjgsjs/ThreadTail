@@ -1,5 +1,6 @@
 // Integration check against a local native build and Kettu checkout. No installation or live data.
-// Usage: node dev/check-engine.mjs ../kettu dist/threadtail-v2-local
+// Usage: node dev/check-engine.mjs ../kettu dist/threadtail-v2-local [--cold]
+// --cold runs only the check of new chats with a cold engine, dev/eval/cold-open.mjs.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
@@ -9,9 +10,12 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { setTimeout as wait } from 'node:timers/promises'
 import { NOW, rows, APART, corpus } from './recall-data.mjs'
+import { coldOpen } from './eval/cold-open.mjs'
 
 const kettuRoot = path.resolve(process.argv[2])
 const folder = path.resolve(process.argv[3])
+const coldOnly = process.argv[4] === '--cold'
+assert.ok(process.argv.length === 4 || (coldOnly && process.argv.length === 5), 'Usage: node dev/check-engine.mjs <Kettu checkout> <native plugin folder> [--cold]')
 const repoRoot = path.resolve(import.meta.dirname, '..')
 const deps = createRequire(path.join(kettuRoot, 'package.json'))
 const vite = createRequire(deps.resolve('vite'))
@@ -62,7 +66,7 @@ const unpacked = path.join(tmp, 'unpacked')
 mkdirSync(unpacked)
 const kind = program.path.endsWith('.zip') ? 'zip' : 'tar.gz'
 await unpackProgram(path.join(folder, program.path), kind, unpacked)
-const file =
+let file =
   process.platform === 'darwin'
     ? path.join(unpacked, program.run, 'Contents', 'MacOS', 'threadtail-rank')
     : path.join(unpacked, program.run)
@@ -70,6 +74,14 @@ const script = readFileSync(path.join(folder, contents.script.entry), 'utf8')
 const { newQuickJSWASMModuleFromVariant } = deps('quickjs-emscripten-core')
 const variant = deps('@jitl/quickjs-wasmfile-release-sync').default
 const engine = { instantiate: () => newQuickJSWASMModuleFromVariant(variant) }
+
+/** New chats with a cold engine. Last, because it takes over the clock while it runs. */
+async function cold() {
+  const failures = await coldOpen({ PluginEnvironment, NativePrograms, nativeDomain, engine, contents, script, file, cwd: tmp })
+  for (const failure of failures) console.error('失败  ' + failure)
+  if (failures.length) process.exitCode = 1
+  else console.log('PASS cold start')
+}
 
 const settings = Object.fromEntries(contents.settings.filter((x) => x.key).map((x) => [x.key, x.default]))
 assert.equal(settings.localModel, 'ask')
@@ -102,12 +114,15 @@ const activeState = {
 
 const id = contents.name
 const errors = []
-let vm, child, domain, ready = false, calls = 0, sends = 0, counter = 0
+/** What Kettu's own code says about the program: null, or 'system' where it has none for this computer. */
+let bar = null
+let native
+let vm, child, domain, ready = false, calls = 0, sends = 0, answers = 0, counter = 0
 const pids = []
 const problem = (e) => errors.push(String(e))
 
 async function boot() {
-  const native = new NativePrograms({
+  native = new NativePrograms({
     programs: {
       async attach(_, { file: f, cwd }, out) {
         const c = (child = spawn(f, [], { cwd, stdio: 'pipe', env: {} }))
@@ -126,7 +141,7 @@ async function boot() {
       async dispose() { if (child?.exitCode === null) child.kill() },
     },
     plugins: {
-      installed: () => [{ id, revision: '1', start: contents.programs.start, script: true, bar: null }],
+      installed: () => [{ id, revision: '1', start: contents.programs.start, script: true, bar }],
       ready: async () => ({ file, cwd: tmp, app: false }),
       firstStart: () => null,
       ran() {},
@@ -137,6 +152,7 @@ async function boot() {
     async deliver(_, event, payload) {
       if (payload.message?.ready) ready = true
       vm.event(event, payload)
+      if (payload.message?.scores) answers++
     },
     started() {},
     log(_, level, msg) { if (level === 'error') problem(msg) },
@@ -154,6 +170,11 @@ async function boot() {
           case 'storage.set': return null
           case 'settings.get': return settings[args[0]]
           case 'sessions.list': return { sessions: activeSessions }
+          case 'sessions.get': {
+            const found = activeSessions.find((s) => s.id === args[0])
+            if (!found) throw Error('No session ' + args[0])
+            return found
+          }
           case 'views.refresh': return null
           default:
             assert.equal(domain.calls[name]?.permission, 'native')
@@ -194,6 +215,9 @@ async function askOnce(projectKey, text) {
     text,
   })
   const ms = performance.now() - start
+  // A slow first batch outlives its question, and the plugin skips the worker until it is done. People
+  // type slower than this loop, so wait for the answer as they would.
+  if (sends !== before) await until(() => answers >= sends || !running(), 'scores')
   assert.deepEqual(reply.errors, [])
   const hint = reply.answers[0]?.attach?.[0]?.text ?? ''
   return {
@@ -254,6 +278,90 @@ async function runSuite(name, pk, data) {
   return { name, targets: data.queries.filter((q) => q.target).length, top1, found, near, fresh, warmMedMs: warm.length ? pct(warm, 0.5) : null }
 }
 
+const running = () => !!child && child.exitCode === null && child.signalCode === null
+async function until(test, what) {
+  for (let i = 0; i < 500; i++) {
+    if (test()) return
+    await wait(10)
+  }
+  assert.fail('Timed out: ' + what)
+}
+async function page(action, view = 'home', params = {}) {
+  const reply = action
+    ? await vm.hook('view.action', { view: 'home', action, locale: 'zh-CN' }, 'call')
+    : await vm.hook('view.data', { view, params, locale: 'zh-CN' }, 'call')
+  assert.deepEqual(reply.errors, [])
+  return JSON.stringify(reply.answers[0])
+}
+
+// The real process and Kettu's own start and stop rules, without anything installed.
+async function lifecycle() {
+  await toggle('on')
+  await until(() => ready && running(), 'start')
+  assert.ok((await askOnce('shop', rows[0].query)).usedNative)
+
+  // A temporary error keeps the note and the process. A confirmed deletion ends both.
+  const first = pids.at(-1), gone = activeSessions.findIndex((s) => s.id === 'shop_A1')
+  const [session] = activeSessions.splice(gone, 1)
+  activeSessions.push({ ...session, get origin() { throw Error('temporarily unavailable') } })
+  await page(null, 'note', { id: 'shop_A1' })
+  assert.ok(activeState.notes.shop_A1 && running())
+  activeSessions.pop()
+  await page(null, 'note', { id: 'shop_A1' })
+  await until(() => !running(), 'end after a deletion')
+  if (process.platform === 'linux') assert(!existsSync('/proc/' + first))
+
+  // The next question starts another process. It answers once ready.
+  ready = false
+  await askOnce('shop', rows[0].query)
+  await until(() => ready && running(), 'restart')
+  assert.notEqual(pids.at(-1), first)
+  assert.ok((await askOnce('shop', rows[0].query)).usedNative)
+
+  // It crashes before it is ready, the user starts it on the plugin's page, and it is used again.
+  await toggle('off')
+  const works = file
+  file = path.join(tmp, 'broken')
+  writeFileSync(file, '#!/bin/sh\nexit 1\n', { mode: 0o755 })
+  await toggle('on')
+  await until(() => !running(), 'crash')
+  await wait(50)
+  assert.match(await page(), /local-mode-failed/)
+  assert.ok(!(await askOnce('shop', rows[0].query)).usedNative)
+  file = works
+  ready = false
+  await native.startByUser(id)
+  await until(() => ready, 'start by the user')
+  await wait(50)
+  assert.doesNotMatch(await page(), /local-mode-failed/)
+  assert.ok((await askOnce('shop', rows[0].query)).usedNative, 'A program the user started must be used')
+
+  // Started by the user while switched off, it is ended again.
+  await toggle('off')
+  await until(() => !running(), 'switch off')
+  await native.startByUser(id)
+  await until(() => ready && !running(), 'end while switched off')
+
+  // Kettu's own refusal on a computer without a program.
+  await shutdown()
+  bar = 'system'
+  await boot()
+  const before = pids.length
+  await toggle('on')
+  const told = await page()
+  assert.match(told, /local-mode-unsupported/)
+  assert.doesNotMatch(told, /隐私与安全性|已开启本地语义增强/)
+  assert.ok(!(await askOnce('shop', rows[0].query)).usedNative)
+  assert.equal(pids.length, before)
+  assert.deepEqual(errors.filter((e) => !/ended by itself/.test(e)), [])
+  console.log('LIFECYCLE: deletion, restart, start by the user, switched off, unsupported')
+}
+
+if (coldOnly) {
+  await cold()
+  process.exit()
+}
+
 try {
   await boot()
   const baseline = await runRecall()
@@ -294,7 +402,9 @@ try {
   assert.deepEqual(afterReboot.results, baseline.results)
   assert.equal(calls, prevCalls)
   assert.equal(pids.length, 1)
+  await lifecycle()
   console.log('PASS native v2 host integration')
 } finally {
   await shutdown()
 }
+await cold()
