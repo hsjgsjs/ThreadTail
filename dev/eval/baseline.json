@@ -10,13 +10,13 @@
       "withSummary": 0,
       "wrongSummary": 0,
       "quiet": 24,
-      "noise": 2,
+      "noise": 0,
       "repeat": 0,
       "missedAfterHint": 0,
       "chatsWithQuietTurns": 24,
-      "disturbed": 2,
+      "disturbed": 0,
       "disturbedTwice": 0,
-      "chars": 7447,
+      "chars": 7051,
       "byGroup": {
         "首句换说法": {
           "wanted": 36,
@@ -27,7 +27,7 @@
         },
         "首句无关": {
           "quiet": 12,
-          "noise": 2,
+          "noise": 0,
           "wrongSummary": 0
         },
         "中途换说法": {
@@ -47,24 +47,24 @@
     "dialogue": {
       "turns": 77,
       "wanted": 15,
-      "hits": 10,
-      "first": 10,
-      "clean": 10,
+      "hits": 12,
+      "first": 12,
+      "clean": 12,
       "withSummary": 5,
-      "wrongSummary": 4,
+      "wrongSummary": 0,
       "quiet": 62,
-      "noise": 11,
+      "noise": 1,
       "repeat": 0,
-      "missedAfterHint": 2,
+      "missedAfterHint": 0,
       "chatsWithQuietTurns": 22,
-      "disturbed": 9,
-      "disturbedTwice": 2,
-      "chars": 4720,
+      "disturbed": 1,
+      "disturbedTwice": 0,
+      "chars": 2867,
       "byGroup": {
         "同词新题": {
           "quiet": 15,
-          "noise": 5,
-          "wrongSummary": 1
+          "noise": 0,
+          "wrongSummary": 0
         },
         "接着本场": {
           "quiet": 17,
@@ -73,31 +73,31 @@
         },
         "独立探索": {
           "quiet": 7,
-          "noise": 3,
-          "wrongSummary": 3
+          "noise": 0,
+          "wrongSummary": 0
         },
         "明确续接": {
           "wanted": 6,
-          "hits": 5,
-          "first": 5,
-          "clean": 5,
+          "hits": 6,
+          "first": 6,
+          "clean": 6,
           "withSummary": 3
         },
         "话题切换": {
           "quiet": 5,
-          "noise": 1,
+          "noise": 0,
           "wrongSummary": 0
         },
         "信息不足": {
           "quiet": 13,
-          "noise": 2,
+          "noise": 1,
           "wrongSummary": 0
         },
         "隐式唤醒": {
           "wanted": 9,
-          "hits": 5,
-          "first": 5,
-          "clean": 5,
+          "hits": 6,
+          "first": 6,
+          "clean": 6,
           "withSummary": 2
         },
         "明确禁用": {
@@ -111,32 +111,10 @@
   "failures": [
     "dialogue/context-shop/2/miss",
     "dialogue/context-shop/2/notFirst",
-    "dialogue/formats/1/noise",
-    "dialogue/formats/1/wrongSummary/csv",
-    "dialogue/formats/2/noise",
     "dialogue/late-csv/3/miss",
     "dialogue/late-csv/3/notFirst",
-    "dialogue/new-cache/1/multipleUnrelated",
-    "dialogue/new-cache/1/noise",
-    "dialogue/new-cache/1/wrongSummary/cache",
-    "dialogue/new-cache/1/wrongSummary/slow",
-    "dialogue/new-chat/1/noise",
-    "dialogue/new-chat/1/wrongSummary/chat",
-    "dialogue/new-coupon/1/noise",
-    "dialogue/new-coupon/1/wrongSummary/coupon",
-    "dialogue/redis-course/3/noise",
-    "dialogue/redis-course/6/noise",
-    "dialogue/return/1/noise",
-    "dialogue/return/3/miss",
-    "dialogue/return/3/notFirst",
-    "dialogue/switch-after-hit/3/noise",
     "dialogue/upgrade/1/noise",
-    "dialogue/upgrade/2/miss",
-    "dialogue/upgrade/2/notFirst",
-    "dialogue/video/1/noise",
     "dialogue/video/2/miss",
-    "dialogue/video/2/notFirst",
-    "probe/first-off-3/1/noise",
-    "probe/first-off-9/1/noise"
+    "dialogue/video/2/notFirst"
   ]
 }

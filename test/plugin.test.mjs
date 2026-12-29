@@ -2808,3 +2808,37 @@ test('home page notes that reading original turns requires Kettu built-in MCP', 
     assert.match(JSON.stringify(page.blocks), pattern, locale)
   }
 })
+
+test('general knowledge, standalone utilities, vague complaints and separate greenfield work stay quiet', async () => {
+  const notes = [
+    note('csv', '导出 CSV 乱码', '订单表用 Excel 打开中文变问号，已加 UTF-8 BOM', { words: '表格中文全是问号, 中文编码' }),
+    note('auth', '登录接口限流', '网关给登录接口设了每分钟十次的限制，超限返回 429', { words: '反复试密码, 登录被刷' }),
+    note('mail', '验证邮件进垃圾箱', '注册信发件域补了 DKIM 记录，还没验证到达率', { words: '新用户收不到注册信, 邮箱验证' }),
+    note('cache', 'Redis 缓存命中率下降', '商品详情键前缀不一致，已统一为 item:v3', { words: '缓存穿透, 命中骤降' }),
+    note('coupon', '优惠券叠加规则', '已决定先打折后满减，最多叠两张', { words: '促销顺序, 券能不能同时用' }),
+    note('i18n', '多语言国际化', '页面文案与货币格式已拆分语言包', { words: '翻译文案, 日语界面' }),
+  ]
+  const sessions = notes.map((n) => session(n.id, n.title))
+  const quiet = [
+    'CSV 导出时字段里有逗号该怎么转义？',
+    '网关一般是做什么的？',
+    '写一个匹配邮箱的正则',
+    '把这段提示词翻译成法语：谢谢你的帮助',
+    '请解释一下 Redis 的哈希和字符串有什么区别',
+    '从零设计一个新的 Redis 缓存架构，先发散一下',
+    '给另一个新店设计优惠券叠加规则，咱们从头想',
+    '开个新方向，做一个登录接口限流教学动画',
+    '用户又投诉了',
+    '客户刚刚反馈有问题',
+  ]
+  for (const text of quiet) {
+    assert.equal(await first(load(notes, { sessions, settings: { adaptive: true } }), text), undefined, text)
+  }
+  // Same-project incidents, same-project redesigns and explicit [回忆] still work.
+  assert.match((await first(load(notes, { sessions, settings: { adaptive: true } }),
+    '我们线上登录接口又被刷了，怎么没返回 429？')).attach[0].text, /id: auth/)
+  assert.match((await first(load(notes, { sessions, settings: { adaptive: true } }),
+    '我想从头重新设计优惠券叠加规则')).attach[0].text, /id: coupon/)
+  assert.match((await first(load(notes, { sessions, settings: { adaptive: true } }),
+    '[回忆] 网关一般是做什么的？')).attach[0].text, /id: auth/)
+})

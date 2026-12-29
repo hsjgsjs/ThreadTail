@@ -86,6 +86,17 @@ let previous = new WeakMap()
 /** Redacted topical terms from recent user messages, kept in memory only until summarized.
  * @type {Map<string, { project: string, first: string[], later: string[], at: number }>} */
 const localCues = new Map()
+/** Hints first attached only as an unrequested weak title guess; one explicit back-reference can confirm them.
+ * @type {Set<string>} */
+const weakHints = new Set()
+/** @param {string} to @param {string} from */
+const weakKey = (to, from) => `${to}\0${from}`
+/** @param {string} id */
+function dropWeakHints(id) {
+  for (const key of weakHints) {
+    if (key.startsWith(id + '\0') || key.endsWith('\0' + id)) weakHints.delete(key)
+  }
+}
 /** @param {{ projectKey: string | null }} session */
 const keyOf = ({ projectKey }) => projectKey ?? NO_PROJECT
 
@@ -125,6 +136,10 @@ async function save() {
     const removed = new Set([...state.forgotten, ...state.excluded])
     state.muted = state.muted.filter(id => !removed.has(id)).slice(-500)
     state.links = state.links.filter(([to, from]) => !removed.has(to) && !removed.has(from) && !!state.notes[from])
+  }
+  if (weakHints.size) {
+    const activeLinks = new Set(state.links.map(([to, from]) => weakKey(to, from)))
+    for (const key of weakHints) if (!activeLinks.has(key)) weakHints.delete(key)
   }
   await kettu.call('storage.set', 'state', state)
 }
@@ -312,6 +327,7 @@ async function verify(state, note, attempt) {
       previous.delete(note)
       vectors.delete(note)
       localCues.delete(note.id)
+      dropWeakHints(note.id)
       // Outstanding confirmations may still hold this object until the next refresh.
       note.title = note.summary = note.words = ''
     }
@@ -504,7 +520,7 @@ function shared(source, wanted, has, rare, owners) {
   }
   const pairsOnly = things.size === 2 && [...things.keys()].every(t => /^[\u3400-\u9fff]{2}$/.test(t))
   const count = [...things.values()].reduce((sum, points) => sum + points, 0)
-  const subject = pairsOnly || (count === 2 && things.size === 1) ? [...things.keys()].join('') : ''
+  const subject = count === 2 && things.size <= 2 ? [...things.keys()].join('') : ''
   return { count, telling, pairsOnly, subject }
 }
 
@@ -514,9 +530,9 @@ function shared(source, wanted, has, rare, owners) {
  * sessions have, such as the project's name, tells none of them apart and counts for nothing.
  * `firm` is false when the `sure` ones rest on generated keywords or two stray pairs alone. They
  * are worth an ID then, but not a summary or a claim. A `casual` long question leaves them out.
- * @param {string} text @param {Note[]} notes @param {boolean} filterVague @param {boolean} casual
+ * @param {string} text @param {Note[]} notes @param {boolean} filterVague @param {boolean} casual @param {boolean} [follow]
  */
-function related(text, notes, filterVague, casual) {
+function related(text, notes, filterVague, casual, follow = false) {
   const known = notes.map((note) => {
     const source = [note.title, note.summary, note.words ?? ''].join('\n').normalize('NFKC').toLowerCase()
     const title = new Set(terms(note.title))
@@ -551,13 +567,17 @@ function related(text, notes, filterVague, casual) {
       const visible = new Set([...title, ...summary])
       for (const [alias, owner] of owners) if (visible.has(owner)) visible.add(alias)
       // Keywords are never shown, so they cannot carry a match alone. Neither can two separate
-      // Chinese pairs outside the title.
-      const firm = count >= bar && (query.some(t => title.has(owners.get(t) ?? t)) ||
+      // Chinese pairs outside the title, or a lone title pair in a long casual question.
+      const titleCount = shared(source, wanted, title, rare, owners).count
+      const firm = count >= bar && ((titleCount > 0 && !(firmOnly && pairsOnly && titleCount < 2)) ||
         (!pairsOnly && shared(source, wanted, visible, rare, owners).count >= bar))
-      const strong = firmOnly ? firm : count >= bar
-      // A shared subject can also refer to different tasks. Keep the ID in either case.
-      const hideDetail = strong && (!firm ||
-        (filterVague && subject !== '' && note.summary !== '' && !backsSubject(text, subject, note)))
+      let strong = firmOnly ? firm : count >= bar
+      // A shared subject can also refer to different tasks. Keep the ID in either case, except
+      // when a generic/mid-chat question hits only the broad topic of a narrower problem title.
+      const unbacked = strong && filterVague && subject !== '' && !backsSubject(text, subject, note)
+      if (unbacked && casual && !PROJECT_CUE.test(text) && titleNarrower(subject, note.title) &&
+          (follow || HOWTO_ASK.test(text))) strong = false
+      const hideDetail = strong && (!firm || (unbacked && note.summary !== ''))
       let score = count
       const counted = new Set()
       for (const term of query) {
@@ -574,11 +594,11 @@ function related(text, notes, filterVague, casual) {
       return { note, strong, firm, maybe, score, hideDetail }
     })
     .sort((a, b) => b.score - a.score || b.note.at - a.note.at)
-  const firm = found.some(one => one.firm)
+  const firm = found.some(one => one.firm && one.strong)
   return {
     matches, frequent, firm,
     // Next to a firm match, one that is not is only a guess.
-    sure: found.filter(one => firm ? one.firm : one.strong)
+    sure: found.filter(one => firm ? (one.firm && one.strong) : one.strong)
       .map(({ note, hideDetail }) => hideDetail ? { ...note, summary: '' } : note),
     maybe: found.filter(({ maybe }) => maybe).map(({ note }) => note),
   }
@@ -586,7 +606,7 @@ function related(text, notes, filterVague, casual) {
 
 // Local semantic fallback. Only the public character table is shared across projects.
 // A lone comparison or quantifier is weak evidence even when rare in this project.
-const VAGUE = new Set('一点 一样 那样 这个 时候 起来 那些 以前 有点 比较 部分 各种 大概 一般'.split(' '))
+const VAGUE = new Set('一点 一样 那样 这个 时候 起来 那些 以前 有点 比较 部分 各种 大概 一般 用户 客户 反馈 投诉'.split(' '))
 // Leave time for the host to attach the hint before its 500 ms deadline.
 const SEMANTIC_MS = 300
 const HAN_DIM = 256
@@ -669,16 +689,29 @@ function measure(query, fields) {
  * Only consider the Chinese characters beyond the matched phrase. Keep short references intact.
  * @param {string} text @param {string} subject @param {Note} note */
 function backsSubject(text, subject, note) {
-  if (text.includes(note.title) || !Array.from(subject).every(c => note.title.includes(c))) return true
+  const titleNorm = note.title.normalize('NFKC').toLowerCase()
+  const textNorm = text.normalize('NFKC').toLowerCase()
+  if (textNorm.includes(titleNorm) || !Array.from(subject).every(c => titleNorm.includes(c))) return true
   /** @type {Set<string>} */
   const rest = new Set()
-  const evidence = note.title + note.summary
-  for (const c of text) {
+  const evidence = titleNorm + note.summary.normalize('NFKC').toLowerCase()
+  for (const c of textNorm) {
     if (c < '\u3400' || c > '\u9fff' || HAN_SKIP.has(c) || subject.includes(c)) continue
     if (evidence.includes(c)) return true
     rest.add(c)
   }
   return rest.size < 3
+}
+
+/** Whether a note's title specifies a narrower problem beyond the matched broad subject.
+ * @param {string} subject @param {string} title */
+function titleNarrower(subject, title) {
+  let extra = 0
+  for (const c of new Set(title.normalize('NFKC').toLowerCase())) {
+    if (c < '\u3400' || c > '\u9fff' || HAN_SKIP.has(c) || subject.includes(c)) continue
+    if (++extra >= 2) return true
+  }
+  return false
 }
 
 /** Does a single shared phrase still have evidence outside the phrase itself?
@@ -1022,6 +1055,23 @@ function exclude(state, id) {
   if (!state.excluded.includes(id)) state.excluded.push(id)
   delete state.notes[id]
   localCues.delete(id)
+  dropWeakHints(id)
+}
+
+// General knowledge, standalone utility tasks and explicitly separate greenfield work
+// should stay quiet unless the user asks for history or describes a project incident.
+const TOPIC_SWITCH = /(?:^|[，,。！？!?\s])(?:换个话题|换一个话题|另起一个话题|聊点别的|不聊这个了)(?:$|[，,。！？!?\s])/
+const SEPARATE_WORK = /(?:开个新方向|另开一个新|换个思路|从零(?:开始)?(?:设计|搭|做|写|构思)一个新|假设没有现有系统|给(?:另一个|另一家|另外一家|别家|一家新)[^，,。！？!?\s]{1,8}|教学动画|课堂(?:例子|案例|练习|投票器)|入门教程|初学者教程)/
+const PROJECT_CUE = /我们|咱们|我(?:们)?的|线上|我们后台|咱们后台|从后台|后台导出|后台服务|刚才|之前|上次|上回|又|还(?:是|没|在)|报错|出错|失败|崩溃|乱码|丢行|变慢|很慢|卡死|卡顿|打不开|连不上|收不到|卖超|变红|掉线|失效|被刷|死锁|超时|漏洞|上线|改回去|跳错|没生效|全表扫描|没翻完|退回|偏色|空白页/
+const GENERAL_ASK = /(?:^|[，,。！？!?\s])(?:请)?(?:解释一下|介绍一下|科普一下|通俗(?:讲|解释)|想了解一下|从原理上说|什么是|写一个(?:匹配|验证|校验)[^，,。！？!?\n]{1,20}的正则|把这(?:段|句)[^，,。！？!?\n]{0,6}翻译成)|(?:(?:一般)?是做什么的|是什么原理|有什么(?:区别|不同|差别)|区别是什么|是什么规则|(?:怎么|如何)转义|一般(?:记录|包含|有)哪些(?:字段|类型|方法|参数)|教程里怎么(?:解释|说|写))/i
+const HOWTO_ASK = /(?:怎么|如何)(?:设置|配置|转义|处理|使用|写)|是什么规则|哪些字段/
+
+/** @param {string} text */
+function skipAutomatic(text) {
+  const prose = proseOf(text)
+  if (SEPARATE_WORK.test(prose)) return true
+  if ((TOPIC_SWITCH.test(prose) || GENERAL_ASK.test(prose)) && !PROJECT_CUE.test(prose)) return true
+  return false
 }
 
 const QUOTED = /「([^」\n]+)」|“([^”\n]+)”|"([^"\n]+)"/
@@ -1371,8 +1421,21 @@ kettu.on('session.beforeSend', async ({ sessionId, session, text }) => {
     const match = await matchHint(state, keyOf(session), sessionId, query, intent, started, browse, follow, /[\u3400-\u9fff]/.test(start), session.agent ?? '', revision, summarizeOn, keywordsOn)
     if (!match || !currentReceiver(state, sessionId, keyOf(session)) || match.revision !== preferenceRevision) return
     if (match.selected.some(n => !n || !current(state, n))) return
-    if (follow && (state.muted.includes(sessionId) || state.links.some(([to, from]) => to === sessionId && from === match.ids[0]))) return
+    const sourceId = match.ids[0]
+    const seenLink = state.links.some(([to, from]) => to === sessionId && from === sourceId)
+    const upgrade = !!(follow && intent && weakHints.has(weakKey(sessionId, sourceId)))
+    if (follow && (state.muted.includes(sessionId) || (seenLink && !upgrade))) return
     rememberHints(state, sessionId, match.ids)
+    for (const id of match.ids) {
+      const k = weakKey(sessionId, id)
+      if (!follow && !browse && !intent && match.kind === 'weak') weakHints.add(k)
+      else weakHints.delete(k)
+    }
+    while (weakHints.size > MAX_LINKS) {
+      const oldest = weakHints.keys().next().value
+      if (oldest === undefined) break
+      weakHints.delete(oldest)
+    }
     changed = true
     return { attach: [{ title: match.title, text: match.text }] }
   } finally {
@@ -1430,6 +1493,7 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   }
   const recent = notes.filter((note) => note.at >= started - RECENT)
   const wide = !intent && !strict && (!adaptive || browse)
+  if (!browse && !intent && !status && !wide && skipAutomatic(query)) return
   const useSemantic = semantic && adaptive && !strict && !browse && !follow
   /** @type {Note[]} */
   let chosen = []
@@ -1469,7 +1533,7 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
     }
     if (!chosen.length) {
       // Someone who refers back or asks for old chats wants the candidates, however long the text.
-      const evidence = related(topic, notes, useSemantic || follow, !intent && !status && !browse)
+      const evidence = related(topic, notes, useSemantic || follow, !intent && !status && !browse, follow)
       const { sure, maybe, matches, firm } = evidence
       chosen = sure
       if (sure.length && !firm && !wide) weak = true
@@ -1509,7 +1573,7 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   const result = hint(weak || follow ? named.map(n => ({ ...n, summary: '' })) : named, earlier, zh, kind, currentAgent)
   if (result) {
     const selected = [...named, ...earlier].map(n => sources.get(n.id))
-    return { ...result, revision, selected, title: zh ? '近期会话线索' : 'Recent chat hints' }
+    return { ...result, kind, revision, selected, title: zh ? '近期会话线索' : 'Recent chat hints' }
   }
 }
 
@@ -2365,8 +2429,12 @@ kettu.on('view.action', async ({ action, row, values, locale }) => {
   for (const id of gone) {
     delete state.notes[id]
     localCues.delete(id)
+    dropWeakHints(id)
   }
-  if (action === 'clear') localCues.clear()
+  if (action === 'clear') {
+    localCues.clear()
+    weakHints.clear()
+  }
   state.forgotten.push(...gone)
   await save()
   return {}

@@ -276,3 +276,30 @@ test('follow-up hints label cross-agent sources and never use in-memory local cu
   assert.match(same, /（id: csv）/)
   assert.doesNotMatch(same, /来自/)
 })
+
+test('explicit follow-up can confirm a weak first-turn guess once without repeating strong hints', async () => {
+  const notes = [
+    note('csv', '导出 CSV 乱码', '订单表用 Excel 打开中文变问号，已加 UTF-8 BOM', { words: '表格中文全是问号, 订单表看不懂' }),
+    note('cache', 'Redis 缓存命中率下降', '商品详情键前缀不一致，已统一为 item:v3'),
+  ]
+  const p = load({ notes })
+  const weak = await say(p, '客户说下载的表格里全是问号')
+  assert.deepEqual(ids(weak), ['csv'])
+  assert.doesNotMatch(weak, /UTF-8 BOM/)
+  await end(p)
+  // An ordinary follow-up still deduplicates; an explicit back-reference upgrades the weak hint once.
+  assert.deepEqual(ids(await next(p, '说回之前的导出 CSV 乱码，那次具体怎么修的？')), ['csv'])
+  assert.equal(await next(p, '说回之前的导出 CSV 乱码'), '')
+  assert.equal(await next(p, '导出 CSV 乱码'), '')
+
+  // A strong first-turn hint never repeats even on an explicit follow-up without [回忆].
+  const strong = load({ notes })
+  const initial = await say(strong, '继续「导出 CSV 乱码」')
+  assert.deepEqual(ids(initial), ['csv'])
+  await end(strong)
+  assert.equal(await next(strong, '说回之前的导出 CSV 乱码'), '')
+
+  // Mid-chat topic switches and generic usage questions on a narrower problem title stay quiet.
+  assert.equal(await next(load({ notes }), 'Redis 缓存的过期时间怎么设置？'), '')
+  assert.equal(await next(load({ notes }), '换个话题，CSV 导出教程里怎么解释分隔符？'), '')
+})
