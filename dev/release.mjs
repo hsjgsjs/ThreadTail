@@ -139,10 +139,25 @@ export function publishDraft({ repo, tag, sha, files, gh }) {
   assert.deepEqual(after.assets.map(a => a.name).sort(), names, `The draft of ${tag} is incomplete. Run again.`)
 }
 
-export const notes = () => `Two packages. Pick one, and do not install both.
+export const notes = () => `### 大幅提升召回效果与准确性 / Major Recall & Accuracy Upgrade
 
-- **threadtail-${NATIVE_VERSION}-native.zip** asks for the permission \`native\` to run the optional on-device semantic engine (Linux x64/arm64, Apple Silicon macOS 14+, Windows x64). The engine stays off until it is turned on.
-- **threadtail-${CLASSIC_VERSION}.zip** is the classic package without that permission. It has the same redaction and recall fixes.
+相比 1.9.5，本版全面升级了中文召回能力与防误报精度：
+
+- **召回率大幅跃升**：内置可选 23 MB 本机中文语义模型（默认关闭、0 额外内存，打开插件首页可一键切换）。开启后，中文口语换说法召回率从 **44.9% 提升至 75.7%**；即使关闭摘要、纯靠标题匹配（零小模型费用），召回率也从 **15.0% 提升至 61.7%**。冷启动首句即可评分，热查询仅需数毫秒。
+- **准确性显著提高，误打扰大降**：重构弱匹配与摘要置信度判断，多轮对话安静轮误提示从 **11/62 降至 1/62**，独立盲测无关轮误报从 **33/70 降至 11/70**，且保持 **0 误附摘要**；修复一句话同时提多个英文专名时的漏召回。
+- **跑偏标题也能看懂为何命中**：旧会话后期换题导致标题看不出关联时，若由摘要命中且允许附摘要，仅补出一小句命中的摘要线索（\`摘要提及：…\`），不泄露整段内容。
+- **隐私与脱敏加固**：补全常见标注型密钥与分段随机串脱敏；本机引擎全程离线、不落盘索引，空闲 5 分钟或清理记录时立即停止并覆零释放内存缓存。
+
+Compared with 1.9.5, this release significantly improves Chinese recall (paraphrase recall **44.9% → 75.7%**, title-only recall **15.0% → 61.7%** with the optional on-device model enabled) while sharply cutting quiet-turn false positives (**11/62 → 1/62** in multi-turn dialogues, **33/70 → 11/70** on the blind set, **0** wrong summaries), adds single-clause summary cues for drifted titles, and strengthens secret redaction and in-memory cache wiping.
+
+---
+
+### 安装包选择 / Two Packages (Pick One)
+
+Two packages. Pick one, and do not install both.
+
+- **threadtail-${NATIVE_VERSION}-native.zip**（原生增强版）asks for the permission \`native\` to run the optional on-device semantic engine (Linux x64/arm64, Apple Silicon macOS 14+, Windows x64). The engine stays off until it is turned on.
+- **threadtail-${CLASSIC_VERSION}.zip**（经典版）is the classic package without that permission. It has the same redaction, anti-noise, and drifted-title cue fixes.
 
 Declining the new permission keeps the installed version as it is, without these fixes. To get them without the permission, install the classic ZIP.
 
