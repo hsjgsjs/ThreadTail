@@ -1,35 +1,26 @@
-Like ChatGPT’s *Reference chat history* or Claude’s *Reference past chats*, an assistant can naturally draw on recent conversations without you repeating all the background.
-
-**ThreadTail brings lightweight, project-scoped chat referencing to Kettu.** Running quietly in the background, when a recent chat in the same project looks relevant, it slips your agent 1–2 lightweight pointers so it can fetch details on demand—and stays silent otherwise.
+Lightweight, project-scoped recent chat referencing for Kettu. ThreadTail runs quietly in the background: when a new or ongoing chat touches a recent thread in the same project, it slips your agent 1–2 pointers to fetch on demand—and stays quiet otherwise.
 
 ### What It Does
 
-- **Quiet hints, low noise:** Chat normally—no manual saving. When a recent chat in the same project seems relevant, ThreadTail attaches 1–2 lightweight pointers (title, ID, and a one-line summary on strong matches). It does not search everything or guarantee matching a specific thread every time, and never dumps full transcripts into context.
-- **Works across agents:** Recent chats from different agents in the same project can reference each other, labeling the source agent on cross-agent hints so your current agent can read original turns via Kettu when needed.
-- **Short-term reference alongside Memory:** Keeps local hints for 14 days by default (including temporary in-memory matching for freshly finished chats awaiting a summary), never reads or edits Kettu Memory, and lets you forget or clear notes anytime.
-- **On-device matching, opt-in per project:** Built-in Chinese semantic matching plus literal matching for English and technical names. Nothing is selected on install; turn off **Write summaries** for titles only (zero light-model calls).
+- **Quiet hints, low noise:** Attaches 1–2 pointers (title, ID, and a one-line summary on strong matches) only when relevant; never dumps full transcripts and does not guarantee matching every time.
+- **Works across agents:** Recent chats from different agents in the same project can reference each other, labeling the source agent on cross-agent hints.
+- **Short-term, separate from Memory:** Keeps up to 30 local notes per project for 14 days by default, never touches Kettu Memory, and can be cleared anytime.
+- **Opt-in per project:** Nothing is selected on install; disable **Write summaries** for titles only (zero light-model calls). Semantic matching is Chinese-only; English and technical terms match literally.
 
-### How to Use It
+### Quick Examples
 
 | Goal | Example |
 |---|---|
 | Mention a recent topic | `The CSV export broke again—can we check how we fixed it?` |
-| Ask about recent progress | `How is Redis going?` |
-| Pick up an earlier chat | `Continue` or `Resume yesterday’s Redis chat` |
-| Refer to another thread mid-chat | `Resume the Redis discussion` |
-| Search wider if not auto-matched | `[recall] yesterday` (any regular turn) |
-| Skip referencing & recording | `[no-memory] Start fresh` (`Don't use previous chats` mutes auto-hints only) |
+| Ask status / resume | `How is Redis going?` / `Resume yesterday’s Redis chat` |
+| Refer to a chat mid-thread | `Resume the Redis discussion` |
+| Search wider on demand | `[recall] yesterday` (any regular turn) |
+| Skip referencing / recording | `[no-memory] Start fresh` (`Don't use previous chats` mutes auto-hints only) |
 
-### Before You Turn It On
+### Before You Start & Privacy
 
-- **Check your light model:** Requires Kettu `>= 0.1.109`. Check **Kettu Settings › Agents › Model for lightweight tasks** for availability and pricing before selecting projects, or disable **Write summaries** for titles only.
-- **Built-in Kettu MCP for original turns:** Reading original turns by ID (`read_session_history`) requires Kettu’s built-in MCP to be enabled for that agent; when off, the agent still sees titles, source labels, and available summaries.
-- **Language note:** Semantic matching currently supports Chinese only; English words and technical names match literally.
+- **Check your light model:** Requires Kettu `>= 0.1.109`. Review **Kettu Settings › Agents › Model for lightweight tasks** before selecting projects. Reading original turns by ID requires Kettu’s built-in MCP.
+- **Data flow:** Runs only in selected projects. With summaries on, redacted excerpts go to your light model (keywords stay local); matched hints and any original turns the agent fetches go to the current model. Providers may differ and sent data cannot be recalled—**keep confidential projects unselected**.
+- **Permissions:** No network, file-system, or command-execution permissions. Local notes are stored in plain text and can be forgotten or cleared anytime.
 
-### Privacy & Data Flow
-
-- Runs **only in selected projects** with **no** network, file-system, or command-execution permissions (`sessions.content` is scoped strictly to selected projects).
-- Past chats flow to up to two models: (1) with summaries on, titles and redacted excerpts go to your light model (keywords stay local); (2) matched titles, IDs, and available summaries go to the current model, plus original turns if the agent reads details.
-- Providers may differ and sent data cannot be recalled. Automated redaction cannot catch names or business secrets—**do not select confidential projects**. Local notes are unencrypted and can be cleared anytime.
-
-Full guide, manual/over-limit summary rules, and permissions: [Full Guide on GitHub](https://github.com/hsjgsjs/ThreadTail/blob/main/docs/GUIDE.md) · [Feedback](https://github.com/hsjgsjs/ThreadTail/issues/new/choose) · [Security](https://github.com/hsjgsjs/ThreadTail/blob/main/SECURITY.md).
+[Full Guide](https://github.com/hsjgsjs/ThreadTail/blob/main/docs/GUIDE.md) · [Feedback](https://github.com/hsjgsjs/ThreadTail/issues/new/choose) · [Security](https://github.com/hsjgsjs/ThreadTail/blob/main/SECURITY.md)

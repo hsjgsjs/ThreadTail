@@ -108,8 +108,8 @@
             "zh-CN": "语义召回（仅中文）"
           },
           "description": {
-            "en": "Match first-message Chinese paraphrases locally without extra model calls. Close matches sharing a topic can add two titles with IDs. English words and technical names still match literally. Inactive when “Only when words match” is on.",
-            "zh-CN": "首句在本机识别中文的不同说法，不额外请求模型。同主题候选得分接近时，可附两条标题和 ID。英文和技术名词仍按字面匹配。开启「只在字面相关时附上」时不生效。"
+            "en": "Match first-message Chinese paraphrases locally without extra model calls (turning this off also disables any local semantic model). Close matches sharing a topic can add two titles with IDs. English and technical terms still match literally. Inactive when “Only when words match” is on.",
+            "zh-CN": "首句在本机识别中文的不同说法，不额外请求模型（关闭时会一并停用本地语义模型）。同主题候选得分接近时，可附两条标题和 ID。英文和技术词仍按字面匹配；开启「只在字面相关时附上」时不生效。"
           },
           "default": true,
           "showWhen": {

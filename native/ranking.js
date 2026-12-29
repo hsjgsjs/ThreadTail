@@ -239,14 +239,14 @@
           type: 'notice',
           id: 'local-mode-guide',
           tone: 'info',
-          title: zh ? '首次使用：选择你的本地召回模式' : 'First-time setup: Choose your recall mode',
+          title: zh ? '首次使用：选择本地召回模式' : 'First-time setup: Choose recall mode',
           text: zh
-            ? '拾话狐内置可选的 23MB 本地中文语义模型，可显著提升中文口语换说法与纯标题召回，并过滤部分弱关键词噪音；开启时约占 51 MiB 内存（空闲 5 分钟自动释放，不联网、不落盘索引）。仅对中文首句生效，纯英文与技术名词仍按字面匹配。\n如果更在意零额外内存，选「原版极简模式」即可，永不启动本地进程。未选择前默认关闭（0 内存），之后随时可切换。'
-            : 'ThreadTail includes an optional 23 MB on-device Chinese semantic model that improves Chinese paraphrase and title-only recall and filters weak keyword noise (~51 MiB RAM while active, freed after 5 min idle; no network or disk index). Applies to Chinese first turns only; English and technical terms still match literally.\nPrefer zero extra memory? Choose Classic mode (never starts the worker). Stays off (0 RAM) until chosen, and you can switch anytime.',
+            ? '可选启用内置 23 MB 中文语义模型，提升中文口语换说法与纯标题召回（如旧会话《登录接口限流》，直接问「接口老是被人刷怎么办」也能命中）。开启约占 50 MB 内存，空闲 5 分钟自动释放，不联网、不落盘；仅对中文首句生效。\n更在意零额外内存可选「原版极简模式」（不启动本地进程）。未选前默认关闭，随时可切换。'
+            : 'Optional 23 MB on-device Chinese semantic model improves Chinese paraphrase and title-only recall (~50 MB RAM while active, freed after 5 min idle; no network or disk index). Applies to Chinese first turns only; English still matches literally.\nPrefer zero extra RAM? Choose Classic mode (worker never starts). Off until chosen; switch anytime.',
           actions: [
             {
               id: 'localModeOn',
-              label: zh ? '开启本地语义增强（推荐 · 约 51 MiB）' : 'Enable local semantic model (~51 MiB)',
+              label: zh ? '开启本地语义增强（推荐 · 约 50 MB）' : 'Enable local semantic model (~50 MB)',
               primary: true,
             },
             {
@@ -260,8 +260,8 @@
 
     const statusText = enabled
       ? zh
-        ? '已开启本地语义增强（仅中文首句，约 51 MiB 内存，空闲 5 分钟自动释放）'
-        : 'Local semantic enhancement on (Chinese first turns only, ~51 MiB RAM, freed after 5 min idle)'
+        ? '已开启本地语义增强（仅中文首句，约 50 MB 内存，空闲 5 分钟自动释放）'
+        : 'Local semantic enhancement on (Chinese first turns only, ~50 MB RAM, freed after 5 min idle)'
       : zh
         ? '原版极简模式（0 额外内存，不启动本地模型进程）'
         : 'Classic lightweight mode (0 extra RAM, worker never starts)'
@@ -285,7 +285,7 @@
         actions: [
           enabled
             ? { id: 'localModeOff', label: zh ? '切换为原版极简模式（0 额外内存）' : 'Switch to classic mode (0 extra RAM)' }
-            : { id: 'localModeOn', label: zh ? '开启本地语义增强（约 51 MiB）' : 'Enable local semantic model (~51 MiB)', primary: true },
+            : { id: 'localModeOn', label: zh ? '开启本地语义增强（约 50 MB）' : 'Enable local semantic model (~50 MB)', primary: true },
         ],
       })
     }
@@ -294,7 +294,7 @@
         type: 'disclosure',
         id: 'local-mode-panel',
         title: zh ? '本地召回模式' : 'Local recall mode',
-        note: enabled ? (zh ? '增强模式 · ~51 MiB' : 'Enhanced · ~51 MiB') : (zh ? '原版极简 · 0 内存' : 'Classic · 0 RAM'),
+        note: enabled ? (zh ? '增强模式 · ~50 MB' : 'Enhanced · ~50 MB') : (zh ? '原版极简 · 0 内存' : 'Classic · 0 RAM'),
         blocks: inner,
       },
     ]
@@ -325,8 +325,8 @@
       await warmIfEnabled()
       return {
         notice: zh
-          ? '已开启本地语义增强（约 51 MiB 内存，空闲 5 分钟自动释放）。'
-          : 'Local semantic enhancement enabled (~51 MiB RAM, freed after 5 min idle).',
+          ? '已开启本地语义增强（约 50 MB 内存，空闲 5 分钟自动释放）。'
+          : 'Local semantic enhancement enabled (~50 MB RAM, freed after 5 min idle).',
       }
     }
     await stop()

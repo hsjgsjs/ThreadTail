@@ -18,7 +18,7 @@ This page holds the complete reference for recall rules, manual summary batches,
 
 ### Boundaries & Details
 
-- **Semantic paraphrase matching currently supports Chinese only** (best with summaries and keywords enabled). English words and technical names match literally.
+- **Chinese-only semantic matching & two modes:** Semantic paraphrase matching currently supports Chinese only (best with summaries and keywords enabled); English words and technical names match literally. The native build bundles an optional **23 MB on-device Chinese semantic model** (off by default at 0 extra RAM, switchable anytime on the home page): when enabled (~50 MB RAM while active), it scores Chinese first turns locally for stronger paraphrase and title-only recall, makes no network calls, writes no disk index, and exits after 5 minutes idle or upon privacy cleanup. Supported on **Linux (x64/arm64)**, **Apple Silicon macOS 14+**, and **Windows (x64)**; Intel Macs automatically use classic pure-JS mode. On macOS, first launch may require allowing the app once in **System Settings › Privacy & Security**, then clicking retry on the home page.
 - **Cross-agent hints & reading original turns:** Matched chats from another agent label their source agent. Reading original turns by ID (`read_session_history`) requires **Kettu’s built-in MCP** to be enabled for the target agent; when off, the agent still sees titles, source labels, and available summaries, but cannot fetch original turns.
 - **Local matching before summaries are ready:** For recent chats still within the 15-minute idle wait or paused by the daily limit, ThreadTail keeps a small set of redacted topical terms in memory only during the current Kettu run for local first-turn and `[recall]` matching—never persisted to disk, never sent to a model, and never attached as excerpts (titles and IDs only). They clear once a summary is written, cleared, or forgotten.
 - **Mid-chat follow-ups:** On by default when **Match the topic** is enabled, matching titles first; when summaries are enabled and a turn aligns with a chat’s title with multiple independent matches in its up-to-date summary, it can also supply one title and ID (still without attaching summaries, generated keywords, or in-memory local cues). A bare “continue” or semantic similarity alone will not trigger a follow-up; pausing the current task skips just that message. If the first turn showed only an unconfirmed weak title guess, one explicit back-reference mid-chat can still confirm it. Turning off follow-ups keeps `[recall]` available; turning off **Chat recall** disables all hints.
@@ -66,8 +66,9 @@ To control initial usage yourself, keep **Write summaries** on and set **Summari
 | `models.ask` | Call your configured light model for one-line summaries and local keywords |
 | `prompt.attach` | Attach initial, follow-up, and manual recall hints to the current chat |
 | `background` | Check idle chats, prune expired notes, and clean up deleted chat notes every 10 minutes |
+| `native` (native build only) | Run the optional 23 MB on-device Chinese semantic worker (off by default; no network or disk index; stops after 5 min idle or on cleanup) |
 
-ThreadTail requests **no** direct network, file-system, or command-execution permissions. Static Chinese character vector attribution and MIT license details are in [THIRD_PARTY_NOTICES.txt](../plugin/THIRD_PARTY_NOTICES.txt).
+The pure-JS build requests **no** direct network, file-system, or command-execution permissions; the native build requests only `native` in addition for the optional offline worker above. Static Chinese vector attribution and native third-party notices are in [THIRD_PARTY_NOTICES.txt](../plugin/THIRD_PARTY_NOTICES.txt) and [native/README.md](../native/README.md).
 
 ## Feedback & Security
 

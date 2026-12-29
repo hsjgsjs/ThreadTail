@@ -14,13 +14,13 @@ const setting = {
   showWhen: { key: 'semantic', is: true },
   title: { en: 'Local recall mode', 'zh-CN': '本地召回模式' },
   description: {
-    en: 'Choose between the 23 MB on-device Chinese semantic model (~51 MiB RAM while active, freed after 5 min idle) and classic pure-JS matching (0 extra RAM). Default guides you once on the home page and stays off (0 RAM) until chosen.',
+    en: 'Switch between the optional 23 MB on-device Chinese semantic model (~50 MB RAM while active, freed after 5 min idle) and classic pure-JS mode (0 extra RAM). Off until chosen on the home page.',
     'zh-CN':
-      '在 23MB 本地中文语义模型（开启约占 51 MiB 内存，空闲 5 分钟自动释放）与原版纯 JS 匹配（0 额外内存）之间切换。默认在插件首页引导选择一次（未选前保持关闭、0 内存）。',
+      '在可选的 23 MB 本地中文语义模型（开启约占 50 MB 内存，空闲 5 分钟自动释放）与原版极简模式（0 额外内存）间切换。未选择前默认关闭。',
   },
   options: [
     { value: 'ask', title: { en: 'Choose on home page (off until chosen)', 'zh-CN': '跟随插件首页选择（默认关闭，0 内存）' } },
-    { value: 'on', title: { en: 'Local semantic enhancement (~51 MiB RAM)', 'zh-CN': '本地语义增强（约 51 MiB 内存）' } },
+    { value: 'on', title: { en: 'Local semantic enhancement (~50 MB RAM)', 'zh-CN': '本地语义增强（约 50 MB 内存）' } },
     { value: 'off', title: { en: 'Classic lightweight mode (0 extra RAM)', 'zh-CN': '原版极简模式（0 额外内存）' } },
   ],
 }
@@ -71,8 +71,10 @@ export function localPlugin({
     manifest.displayName = 'ThreadTail (v2 local)'
     config.title = { en: 'ThreadTail (v2 local)', 'zh-CN': '拾话狐 ThreadTail（v2 试用）' }
   }
-  config.description.en += ' Includes an optional local 23 MB semantic engine with native execution permission.'
-  config.description['zh-CN'] += ' 内置可选 23MB 本地语义引擎，安装需授予原生程序权限。'
+  config.description.en =
+    'Lets your agent reference relevant recent chats in the same project. Chinese-only semantics with an optional 23 MB on-device model (off by default; requests native permission).'
+  config.description['zh-CN'] =
+    '让 AI 在合适时参考同项目的近期对话。仅支持中文语义，内置可选 23 MB 本地模型（默认关闭，安装需原生程序权限）；摘要发给轻量模型，命中线索发给当前模型。'
   manifest.description = config.description.en
   const source = read('plugin/sh.kettu/main.js') + '\n' + read('native/ranking.js')
   return { manifest, source }
@@ -135,22 +137,40 @@ https://github.com/nlohmann/json/tree/v3.12.0
 Each platform archive contains LICENSE.bge, LICENSE.json, LICENSE.onnxruntime and ThirdPartyNotices.txt.
 `,
   )
-  for (const [rel, prefix, replacement] of [
+  for (const [rel, rules] of [
     [
       'README.md',
-      '- Runs **only in selected projects**',
-      '- The optional on-device semantic model is off by default (0 extra RAM) with a first-time chooser on the home page. This build requests native permission at installation. When enabled, it scores redacted Chinese first-turn queries against eligible note titles and permitted summaries/keywords in selected projects, keeping a bounded in-memory vector cache only while running. It writes no index to disk and makes no network requests.',
+      [
+        [
+          '- **Opt-in per project:**',
+          '- **Opt-in per project & two modes:** Nothing is selected on install; disable **Write summaries** for titles only. Includes an optional 23 MB on-device Chinese semantic model (~50 MB RAM, off by default, switchable anytime on the home page) for stronger Chinese paraphrase and title-only recall. English and technical terms match literally.',
+        ],
+        [
+          '- **Permissions:**',
+          '- **Permissions & platforms:** Requests native execution permission for the optional on-device engine (Linux x64/arm64, Apple Silicon macOS 14+, Windows x64; Intel Mac uses classic mode). Off until enabled; makes no network requests, writes no disk index, and stops on idle (5 min) or cleanup. On macOS, first launch may require allowing the app once in System Settings › Privacy & Security. Local notes are stored in plain text.',
+        ],
+      ],
     ],
     [
       'README.zh-CN.md',
-      '- 仅在手动勾选的项目内运行',
-      '- 本地语义增强默认关闭（0 额外内存），首次打开插件首页会引导选择模式，随时可一键切回原版极简模式。安装时需授予原生程序权限，程序以你的系统用户身份运行。开启后仅在已勾选项目内用脱敏后的中文首句、候选标题及设置允许使用的摘要与关键词打分，并在进程内存中短暂缓存近期笔记向量。程序不联网、不落盘任何索引，关闭或空闲 5 分钟后自动释放。',
+      [
+        [
+          '- **本机匹配，按项目开启**',
+          '- **双模式本机匹配，按项目开启**：默认不勾选任何项目；支持关闭「生成摘要」仅用标题匹配。内置可选 23 MB 本地中文语义模型（默认关闭、0 内存，首页随时一键切换，开启约占 50 MB 内存），可提升中文口语换说法与纯标题召回（如旧会话《登录接口限流》，直接问「接口老是被人刷怎么办」也能命中）。英文与技术词仍按字面匹配。',
+        ],
+        [
+          '- **权限边界**',
+          '- **权限与平台**：原生增强包安装时需授予原生程序权限，仅在手动开启增强模式时启动，不联网、不落盘索引，空闲 5 分钟或清理记录后立即退出释放内存。支持 Linux (x64/arm64)、Apple Silicon macOS 14+ 与 Windows (x64)，Intel Mac 自动用原版模式；macOS 首次启用若遇系统拦截，在「系统设置 › 隐私与安全性」放行一次后重试即可。本机笔记明文存放，随时可清除。',
+        ],
+      ],
     ],
   ]) {
     const lines = read('plugin/' + rel).split('\n')
-    const i = lines.findIndex((line) => line.startsWith(prefix))
-    if (i < 0) throw Error('Review privacy notice in ' + rel)
-    lines[i] = replacement
+    for (const [prefix, replacement] of rules) {
+      const i = lines.findIndex((line) => line.startsWith(prefix))
+      if (i < 0) throw Error('Review notice line in ' + rel + ': ' + prefix)
+      lines[i] = replacement
+    }
     put(rel, lines.join('\n'))
   }
   console.log('Packaged native plugin folder:', resolved)
