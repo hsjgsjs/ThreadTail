@@ -6,6 +6,10 @@
 __pycache__/
 *.py[cod]
 *.zip
+*.tar.gz
+*.tgz
+*.bundle
+*.patch
 *.log
 .DS_Store
 .idea/
@@ -22,8 +26,12 @@ __pycache__/
 *.jsonl
 *.safetensors
 *.onnx
+*.ort
 /.kettu/
 /.claude/
 /.codex/
 /sessions/
 /models/
+/private-research/
+/experiments/
+/scratch/

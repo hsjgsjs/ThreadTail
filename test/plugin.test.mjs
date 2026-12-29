@@ -2673,19 +2673,19 @@ test('hints label the source agent only when crossing agents and strip opaque pl
     note('d', '语音提醒配置', '配置了早间提醒'),
   ]
   const sessions = [
-    session('a', notes[0].title, { agent: 'claude-code~self-claude' }),
+    session('a', notes[0].title, { agent: 'claude-code~primary' }),
     session('b', notes[1].title, { agent: 'codex~team' }),
     session('c', notes[2].title, { agent: 'plugin~p0123456789ab-helper' }),
     session('d', notes[3].title, { agent: 'external~muse-0123456789ab' }),
   ]
   const p = load(notes, { sessions, settings: { adaptive: true, maxAttach: 2 } })
-  const same = (await first(p, '登录接口的限流阈值调一下', { agent: 'claude-code~self-claude' })).attach[0].text
+  const same = (await first(p, '登录接口的限流阈值调一下', { agent: 'claude-code~primary' })).attach[0].text
   assert.match(same, /（id: a）/)
   assert.doesNotMatch(same, /来自/)
 
   const crossZh = (await first(load(notes, { sessions, settings: { adaptive: true, maxAttach: 2 } }),
-    '登录接口的限流阈值调一下', { agent: 'claude-code~my-model-deepseek' })).attach[0].text
-  assert.match(crossZh, /（来自 claude-code~self-claude，id: a）/)
+    '登录接口的限流阈值调一下', { agent: 'claude-code~secondary-profile' })).attach[0].text
+  assert.match(crossZh, /（来自 claude-code~primary，id: a）/)
 
   const crossEn = (await first(load(notes, { sessions, settings: { adaptive: true, maxAttach: 2 } }),
     'Check the CSV export flags for --json', { agent: 'antigravity' })).attach[0].text
@@ -2707,14 +2707,14 @@ test('cross-agent labels stay within hint budgets and drop labels before droppin
     const notes = Array.from({ length: 5 }, (_, i) => note(
       '889aeb12-7532-4ae4-baab-12345678900' + i, (topic + ' ' + i).padEnd(40, 'x'), String(i).repeat(70),
     ))
-    const sessions = notes.map((n) => session(n.id, n.title, { agent: 'claude-code~my-model-deepseek' }))
+    const sessions = notes.map((n) => session(n.id, n.title, { agent: 'claude-code~secondary-profile' }))
     const prefix = topic.startsWith('Redis') ? '[recall] ' : '[回忆] '
     for (const maxAttach of [5, 2]) {
       const p = load(notes, { sessions, settings: { adaptive: true, maxAttach, titles: 0 } })
       const h = (await first(p, prefix + topic, { agent: 'antigravity' })).attach[0].text
       assert.equal(h.match(/id: [\da-f-]{36}/g)?.length, maxAttach, `${topic} ${maxAttach}`)
       assert.ok(Array.from(h).length <= 800 + Math.max(0, maxAttach - 2) * 180, `${topic} ${maxAttach}`)
-      if (maxAttach === 2) assert.equal(h.match(/claude-code~my-model-deepseek/g)?.length, 2, topic)
+      if (maxAttach === 2) assert.equal(h.match(/claude-code~secondary-profile/g)?.length, 2, topic)
     }
   }
 })
@@ -2738,7 +2738,7 @@ test('recent unsummarized sessions use in-memory redacted cues for first-turn re
   assert.doesNotMatch(JSON.stringify(p.storage.get('state')), /ThreadTail|上架预检|CODE_ONLY|QUOTED_ONLY|dXNlc/)
 
   // Within the 15-minute idle wait (no summary yet), another agent recalls the recent work session.
-  const h = (await first(p, '帮我看看最近做的 ThreadTail 跨 agent 注入和上架准备', { agent: 'claude-code~my-model-deepseek' })).attach[0].text
+  const h = (await first(p, '帮我看看最近做的 ThreadTail 跨 agent 注入和上架准备', { agent: 'claude-code~secondary-profile' })).attach[0].text
   assert.match(h, /kettu 记忆插件审查与优化/)
   assert.match(h, /来自 antigravity，id: work/)
   assert.doesNotMatch(h, /上架预检|dXNlc|CODE_ONLY/)
