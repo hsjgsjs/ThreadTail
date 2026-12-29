@@ -2197,6 +2197,31 @@ test('new redaction rules cover the prompt, titles, output and keywords', async 
   assert.doesNotMatch(p.questions[0].prompt + JSON.stringify(kept(p)), /MASKED_EXAMPLE|zzzzzz/)
 })
 
+test('a lone key label hides generated values without hiding ordinary key names', async () => {
+  const value = 'a1b2c3d4'.repeat(4)
+  const secrets = ['key:', 'key: ', 'KEY=', 'key：', 'key是', 'key is ', 'key ', '"key": "', 'OPENAI_KEY=', 'access_key=',
+    'accessKey: ', 'SecretKey=', '密钥 ', '令牌 '].map(prefix => prefix + value)
+  // Dotted and base64 values are hidden whole, not just up to the first sign.
+  secrets.push('key: ' + value + '.tailpart', 'key=' + value + '/tailpart+x==')
+  const plain = ['primary key: customer_id', 'foreign key: order_items_id', 'key: projectKeyMappingTable', 'key=index',
+    'hotkey: Ctrl+Shift+P', 'monkey: ' + 'x9'.repeat(10), 'key component-library-v2-migration', '密钥 怎么轮换',
+    'key: src/components/v2/index.ts', 'commit ' + 'c0ffee12'.repeat(5)]
+  // One message each: the prompt keeps only the start of a message.
+  const asked = async (/** @type {string} */ text) => {
+    const n = idleNote()
+    const p = load([n], { sessions: [session(n.id, text)], turns: { a: [turn(1, text + ' 之后的说明 ' + LONG, LONG)] },
+      modelsAsk: () => '更换 ' + text + '\nKeywords: ' + text })
+    await p.advance(10 * MINUTE)
+    return { prompt: p.questions[0].prompt, saved: JSON.stringify(kept(p)) }
+  }
+  for (const text of secrets) {
+    const { prompt, saved } = await asked(text)
+    assert.doesNotMatch(prompt + saved, /a1b2c3d4|tailpart/, text)
+    assert.match(prompt, /\*\*\*.* 之后的说明/, text)
+  }
+  for (const text of plain) assert.ok((await asked(text)).prompt.includes(text + ' 之后的说明'), text)
+})
+
 test('ambiguous paragraphs after a tool and compacted tool output stay out of the prompt', async () => {
   const steps = '[Run bash: sample]\nFIRST_BLOCK\n\nINTERNAL_FIELD=SECOND_BLOCK\n\nTHIRD_BLOCK'
   const p = load([idleNote()], { turns: { a: [turn(1, LONG, steps), turn(2, '/compact', steps)] }, modelsAsk: () => '摘要' })
@@ -2289,6 +2314,23 @@ test('previously saved summaries and keywords pass through new redaction before 
   const result = await first(p, '继续')
   assert.match(result.attach[0].text, /api key: \*\*\*/)
   assert.doesNotMatch(JSON.stringify(kept(p)), /EXAMPLE_REDACT/)
+})
+
+test('redaction stays fast over long blank runs', async () => {
+  const n = idleNote()
+  const blank = ' '.repeat(100_000) + '\n'.repeat(100_000)
+  const p = load([n], { turns: { a: [turn(1, 'token' + blank + LONG, 'key' + blank + LONG)] }, modelsAsk: () => '摘要' })
+  const started = performance.now()
+  await p.advance(10 * MINUTE)
+  // Quadratic matching took over half a minute here. The bound is loose for slow machines.
+  assert.ok(performance.now() - started < 5000)
+})
+
+test('notes kept before the lone key rule are cleaned on load, also with a full-width colon alone', async () => {
+  // No ASCII separator anywhere in this note, so the shortcut before the check must not skip it.
+  const p = load([note('db', '网关排查', '更换key：' + 'a1b2c3d4'.repeat(4))], smart)
+  const result = await first(p, '继续')
+  assert.match(result.attach[0].text, /更换key：\*\*\*/)
 })
 
 test('newly seen temporary titles never enter title-only imports', async () => {

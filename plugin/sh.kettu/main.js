@@ -101,8 +101,8 @@ function load() {
       }
       // Previously stored results may predate the current redaction rules.
       for (const note of Object.values(state.notes)) {
-        // The newly supported key and header formats all have an ASCII separator.
-        if (!/[-_\t :=]/.test(note.title + note.summary + (note.words ?? ''))) continue
+        // Every supported key and header format has one of these separators, or 是 / 为.
+        if (!/[-_\t :=：是为]/.test(note.title + note.summary + (note.words ?? ''))) continue
         note.title = hide(note.title)
         note.summary = hide(note.summary)
         if (note.words) note.words = hide(note.words)
@@ -190,7 +190,8 @@ const PRIVATE = [
   /\b(?:hf_|npm_|xai-)[\w-]{20,}/g,
   // Explicit auth headers can carry short values. Outside headers require token
   // structure so ordinary terms such as "Basic authentication" survive upgrades.
-  /(?<=(?:authorization|auth)["']?[ \t]*[:=][ \t]*["']?)Basic[ \t]+[A-Za-z0-9+/_-]{4,}={0,2}/gi,
+  // The value is looked at first: a look behind from every blank of a long run is quadratic.
+  /(?=Basic[ \t])(?<=(?:authorization|auth)["']?[ \t]*[:=][ \t]*["']?)Basic[ \t]+[A-Za-z0-9+/_-]{4,}={0,2}/gi,
   /\bBasic[ \t]+(?=[A-Za-z0-9+/_-]*[0-9+/=]|[A-Za-z]*[a-z][A-Z]|[A-Z]{2,}[a-z])[A-Za-z0-9+/_-]{12,}={0,2}/g,
   COOKIE,
   /\bgh[opsur]_\w{20,}|\bgithub_pat_\w{20,}|\bglpat-[\w-]{16,}/g,
@@ -199,7 +200,12 @@ const PRIVATE = [
   /\beyJ[\w-]{8,}\.[\w-]{8,}(\.[\w-]*)?/g,
   /\bBearer\s+[\w.~+/-]{16,}=*/gi,
   /(?<=:\/\/[^\s/:@]*:)[^\s/@]+(?=@)/g,
-  /(?<=(password|passwd|pwd|secret|token|api[ \t_-]?key|密码|口令|密钥|令牌)["'`]?\s*(is|[:=：是为])\s*["'`]?)[\w!#$%&*+./=?@^~-]{6,}/gi,
+  /(?=[\w!#$%&*+./=?@^~-])(?<=(password|passwd|pwd|secret|token|api[ \t_-]?key|密码|口令|密钥|令牌)["'`]?\s*(is|[:=：是为])\s*["'`]?)[\w!#$%&*+./=?@^~-]{6,}/gi,
+  // A lone "key" is an ordinary word, so its value has to look generated: 16 signs or more with
+  // a letter and a digit. Spaces are bounded to keep long blank runs cheap.
+  /(?<=(?:(?<![a-z0-9])|access|secret|app|auth|private)key["'`]?\s{0,3}(?:[:=：是为]|is\b)\s{0,3}["'`]?)(?=[\w+~-]*\d)(?=[\w+~-]*[a-z])[\w+~-]{16,}[\w+/=.~-]*/gi,
+  // With only a space between, a hyphenated name is more likely than a value.
+  /(?<=(?:(?<![a-z0-9])key|密码|口令|密钥|令牌)[ \t]{1,3}["'`]?)(?=[a-z0-9]*\d)(?=[a-z0-9]*[a-z])[a-z0-9]{16,}[\w+/=.~-]*/gi,
   /(?<![\w.+-])[\w.+-]+@[\w-]+(\.[\w-]+)*\.[a-z]{2,}\b/gi,
   /(?<!\d)(1[3-9]\d{9}|\d{17}[\dXx])(?!\d)/g,
 ]
