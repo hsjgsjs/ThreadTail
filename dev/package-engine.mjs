@@ -3,6 +3,7 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { checkPrograms, lockedEngine } from './engine.mjs'
 import { CLASSIC_VERSION, NATIVE_VERSION, checkVersions } from './release.mjs'
 
 const root = resolve(import.meta.dirname, '..')
@@ -81,25 +82,6 @@ export function localPlugin({
   manifest.description = config.description.en
   const source = [read('plugin/sh.kettu/main.js'), read('native/vector-cache.js'), read('native/ranking.js')].join('\n')
   return { manifest, source }
-}
-
-function validateReleasePrograms(programs, repository, version) {
-  if (!Array.isArray(programs) || programs.length === 0) throw Error('programs.json must be a non-empty array')
-  // A release is never changed afterwards, so its engines have to be those of the same version.
-  const prefix = `${repository}/releases/download/v${version}/`
-  const seen = new Set()
-  for (const p of programs) {
-    if (!['linux', 'darwin', 'win32'].includes(p.platform)) throw Error(`Invalid platform: ${p.platform}`)
-    if (!['arm64', 'x64', 'universal'].includes(p.arch)) throw Error(`Invalid arch: ${p.arch}`)
-    if (typeof p.url !== 'string' || !p.url.startsWith(prefix)) throw Error(`URL must start with ${prefix}: ${p.url}`)
-    if (typeof p.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(p.sha256)) throw Error(`Invalid sha256: ${p.sha256}`)
-    if (!Number.isInteger(p.size) || p.size < 1) throw Error(`Invalid size: ${p.size}`)
-    if (typeof p.run !== 'string' || !p.run) throw Error(`Missing run target for ${p.platform}/${p.arch}`)
-    if (p.platform === 'darwin' && !/\.app$/i.test(p.run)) throw Error(`macOS run must end with .app: ${p.run}`)
-    const key = `${p.platform}/${p.arch}`
-    if (seen.has(key)) throw Error(`Duplicate target: ${key}`)
-    seen.add(key)
-  }
 }
 
 function writeFolder(folder, { manifest, source, localArchive = null, force = false }) {
@@ -190,8 +172,8 @@ function main() {
 
   if (clean[0] === '--release' && clean.length === 3) {
     const programs = JSON.parse(readFileSync(clean[1], 'utf8'))
-    const baseManifest = JSON.parse(read('plugin/plugin.json'))
-    validateReleasePrograms(programs, baseManifest.repository, version)
+    // The engine may come from an older release than the package. See dev/engine.mjs.
+    checkPrograms(programs, lockedEngine().version)
     const built = localPlugin({ programs, trialTitle, version })
     writeFolder(clean[2], { ...built, force })
     return

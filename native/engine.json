@@ -1,0 +1,38 @@
+{
+  "version": "2.1.0",
+  "source": "1c65f952e99be293d7b8cae3eae68670fc5781e2e8f4ebd7d088b331abed873e",
+  "programs": [
+    {
+      "platform": "darwin",
+      "arch": "arm64",
+      "url": "https://github.com/hsjgsjs/ThreadTail/releases/download/v2.1.0/threadtail-rank-darwin-arm64.tar.gz",
+      "sha256": "87bf129e879e514551d6e5bd3fc798929e62e5ee39ad24f1854a535869c5a593",
+      "size": 23747426,
+      "run": "ThreadTailRank.app"
+    },
+    {
+      "platform": "win32",
+      "arch": "x64",
+      "url": "https://github.com/hsjgsjs/ThreadTail/releases/download/v2.1.0/threadtail-rank-win32-x64.zip",
+      "sha256": "568c7603824008cd3a9c98da24fcf4bf075fba9e79f435500db25bbe6c103465",
+      "size": 22160712,
+      "run": "threadtail-rank.exe"
+    },
+    {
+      "platform": "linux",
+      "arch": "arm64",
+      "url": "https://github.com/hsjgsjs/ThreadTail/releases/download/v2.1.0/threadtail-rank-linux-arm64.tar.gz",
+      "sha256": "e74774bf4b12b649354ef16e5c20d5ea02e2a8753ab25e544a0db26c97952e78",
+      "size": 23492108,
+      "run": "threadtail-rank"
+    },
+    {
+      "platform": "linux",
+      "arch": "x64",
+      "url": "https://github.com/hsjgsjs/ThreadTail/releases/download/v2.1.0/threadtail-rank-linux-x64.tar.gz",
+      "sha256": "8a4596d24005ba580c65c4cee08917739e0e0825e7ac5eae8965d769d60ec45e",
+      "size": 24456815,
+      "run": "threadtail-rank"
+    }
+  ]
+}

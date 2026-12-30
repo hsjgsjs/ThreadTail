@@ -6,6 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { loadPluginFromSource } from '../vendor/plugin-api/testing.mjs'
 import { localPlugin, runTargetFor } from '../dev/package-engine.mjs'
+import { lockedEngine } from '../dev/engine.mjs'
 import { NATIVE_VERSION } from '../dev/release.mjs'
 import { NOW, corpus } from '../dev/recall-data.mjs'
 
@@ -371,7 +372,7 @@ test('multi-platform manifest builder emits valid 4-platform targets and --relea
   assert.equal(runTargetFor('darwin'), 'ThreadTailRank.app')
   assert.equal(runTargetFor('win32'), 'threadtail-rank.exe')
   const hash = 'a'.repeat(64)
-  const base = `https://github.com/hsjgsjs/ThreadTail/releases/download/v${NATIVE_VERSION}`
+  const base = `https://github.com/hsjgsjs/ThreadTail/releases/download/v${lockedEngine().version}`
   const programs = [
     { platform: 'linux', arch: 'x64', url: `${base}/threadtail-rank-linux-x64.tar.gz`, sha256: hash, size: 1024, run: 'threadtail-rank' },
     { platform: 'linux', arch: 'arm64', url: `${base}/threadtail-rank-linux-arm64.tar.gz`, sha256: hash, size: 1024, run: 'threadtail-rank' },

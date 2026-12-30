@@ -1,36 +1,27 @@
 // Guards for the release workflow. Two packages leave this repository and must never be mixed up:
 //   native   threadtail-<native/VERSION>-native.zip, with the permission `native` and four linked engines
+//            of their own version, which native/engine.json holds. See dev/engine.mjs.
 //   classic  threadtail-<plugin/plugin.json>.zip, the plain plugin/ folder without that permission
 //
-//   node dev/release.mjs tag                                  check TAG_INPUT or the pushed tag, print tag and version
+//   node dev/release.mjs tag                                  check TAG_INPUT or the pushed tag, print tag, versions and engine mode
 //   node dev/release.mjs verify native|classic <folder|zip> [assets folder]
 //   node dev/release.mjs publish <file>...                    fill the draft release of this very commit
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { createHash } from 'node:crypto'
 import { appendFileSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
+import { checkFiles, checkPrograms, engineMode, lockedEngine } from './engine.mjs'
+import { older } from './versions.mjs'
 
 const ROOT = path.resolve(import.meta.dirname, '..')
 const read = name => readFileSync(path.join(ROOT, name), 'utf8')
 export const NATIVE_VERSION = read('native/VERSION').trim()
 export const CLASSIC_VERSION = JSON.parse(read('plugin/plugin.json')).version
-const ENGINES = ['darwin/arm64', 'linux/arm64', 'linux/x64', 'win32/x64']
 
 /** The last version from before the packages were split. Its contents are settled. */
 const LAST_SINGLE = '1.9.5'
-
-const numbers = version => {
-  assert.match(version, /^\d+\.\d+\.\d+$/, 'Expected a version as major.minor.patch')
-  return version.split('.').map(Number)
-}
-export const older = (a, b) => {
-  const [x, y] = [numbers(a), numbers(b)]
-  const i = x.findIndex((n, j) => n !== y[j])
-  return i >= 0 && x[i] < y[i]
-}
 
 /** Kettu updates by number alone, across both packages. So the classic one stays below the native one. */
 export function checkVersions(classic = CLASSIC_VERSION, native = NATIVE_VERSION) {
@@ -47,8 +38,9 @@ export function releaseTag(env, version = NATIVE_VERSION) {
   return { tag, version }
 }
 
-/** @param {'native' | 'classic'} kind @param {string} folder @param {string} [assets] */
-export function verifyPackage(kind, folder, assets) {
+/** @param {'native' | 'classic'} kind @param {string} folder @param {string} [assets]
+ * @param {import('./engine.mjs').Engine} [engine] */
+export function verifyPackage(kind, folder, assets, engine = lockedEngine()) {
   const file = name => readFileSync(path.join(folder, name), 'utf8')
   const manifest = JSON.parse(file('plugin.json'))
   const config = manifest.extensions['sh.kettu']
@@ -68,17 +60,11 @@ export function verifyPackage(kind, folder, assets) {
   assert.equal(config.native.source, manifest.repository)
   assert.ok(script.includes("'native.start'") && config.settings.some(s => s.key === 'localModel'), 'The engine script is missing')
   const { programs } = config.native
-  assert.deepEqual(programs.map(p => p.platform + '/' + p.arch).sort(), ENGINES)
-  const base = `${manifest.repository}/releases/download/v${NATIVE_VERSION}/`
-  for (const p of programs) {
-    assert.ok(!('path' in p), 'A local engine cannot be published')
-    assert.ok(p.url.startsWith(base) && !p.url.slice(base.length).includes('/'), 'Engine outside of release v' + NATIVE_VERSION + ': ' + p.url)
-    assert.match(p.sha256, /^[0-9a-f]{64}$/)
-    if (!assets) continue
-    const target = path.join(assets, p.url.slice(base.length))
-    assert.equal(statSync(target).size, p.size, target + ': size differs from the manifest')
-    assert.equal(createHash('sha256').update(readFileSync(target)).digest('hex'), p.sha256, target + ': hash differs from the manifest')
-  }
+  checkPrograms(programs, engine.version, manifest.repository)
+  // Another hash for the same engine would make everyone download it again.
+  if (engine.programs) assert.deepEqual(programs, engine.programs, 'The engines differ from native/engine.json')
+  else assert.equal(engine.version, NATIVE_VERSION, 'A new engine has the version of its package')
+  if (assets) checkFiles(programs, assets)
   return manifest.version
 }
 
@@ -139,7 +125,14 @@ export function publishDraft({ repo, tag, sha, files, gh }) {
   assert.deepEqual(after.assets.map(a => a.name).sort(), names, `The draft of ${tag} is incomplete. Run again.`)
 }
 
-export const notes = () => `### 冷启动与长问题匹配
+/** @param {import('./engine.mjs').Engine} engine */
+const engineNotes = ({ version, programs }) => programs && version !== NATIVE_VERSION
+  ? { zh: `本机引擎沿用 v${version}，已经下载过该引擎的用户更新时无需再次下载，首次安装时由 Kettu 自动下载。`,
+    en: `The on-device engine is still the one of v${version}. Updates do not download it again if you already have it, and Kettu downloads it on a first install.` }
+  : { zh: 'Kettu 会自动下载对应的引擎，无需手动安装 `threadtail-rank-*`。',
+    en: 'Kettu downloads the appropriate engine automatically. You can skip the `threadtail-rank-*` files.' }
+
+export const notes = (engine = lockedEngine()) => `### 冷启动与长问题匹配
 
 - 增强模式会在本机保存已授权笔记的向量。引擎空闲退出后，下次提问可以复用已有向量，减少重复计算。首次建立缓存仍需时间。关闭增强模式会清除向量缓存。
 - 两个版本都减少了长问题因零散词语重合而带出的无关提示。增强模式超时后也会使用这套规则，可能漏掉部分换说法的提问。
@@ -149,7 +142,7 @@ export const notes = () => `### 冷启动与长问题匹配
 - **threadtail-${NATIVE_VERSION}-native.zip** 原生增强版，需授予 \`native\` 权限。本机语义模型默认关闭，支持 Linux x64/arm64、Apple 芯片的 Mac（macOS 14+）和 Windows x64。
 - **threadtail-${CLASSIC_VERSION}.zip** 经典版，包含相同的经典匹配改进，无需原生程序权限。
 
-Kettu 会自动下载对应的引擎，无需手动安装 \`threadtail-rank-*\`。macOS 引擎默认未经 Apple 公证，首次启动时可能被系统拦截。
+${engineNotes(engine).zh}macOS 引擎默认未经 Apple 公证，首次启动时可能被系统拦截。
 
 ---
 
@@ -163,14 +156,14 @@ Kettu 会自动下载对应的引擎，无需手动安装 \`threadtail-rank-*\`�
 - **threadtail-${NATIVE_VERSION}-native.zip** requires the \`native\` permission. The optional on-device model is off by default. It supports Linux x64/arm64, Apple Silicon Macs with macOS 14 or later, and Windows x64.
 - **threadtail-${CLASSIC_VERSION}.zip** includes the same classic matching improvements without the \`native\` permission.
 
-Kettu downloads the appropriate engine automatically. You can skip the \`threadtail-rank-*\` files. The macOS engine is not notarized by default, so macOS may block it on first launch.
+${engineNotes(engine).en} The macOS engine is not notarized by default, so macOS may block it on first launch.
 `
 
 function main([command, ...args]) {
   if (command === 'tag') {
     checkVersions()
-    const { tag, version } = releaseTag(process.env)
-    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `tag=${tag}\nversion=${version}\nclassic=${CLASSIC_VERSION}\n`)
+    const { tag, version } = releaseTag(process.env), engine = engineMode()
+    if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `tag=${tag}\nversion=${version}\nclassic=${CLASSIC_VERSION}\nengine=${engine}\n`)
     console.log(tag)
   } else if (command === 'verify' && ['native', 'classic'].includes(args[0]) && args[1]) {
     let folder = path.resolve(args[1]), unpacked = null

@@ -34,4 +34,13 @@ node dev/check-engine.mjs <Kettu checkout> dist/threadtail-v2-local --cache  # w
 
 ## Multi-Platform Release Build
 
-The version comes from [VERSION](VERSION), and the release tag must be `v` plus that version. Use `.github/workflows/build-engine.yml` to compile, verify (96/96 WordPiece parity, cached batch parity, Linux GLIBC ceiling, macOS post-tar `codesign --verify --deep --strict`), attest (`actions/attest-build-provenance`), and package all 4 platform archives + `programs.json` for Kettu Marketplace release. The draft release is bound to the commit of the run and also holds the classic package without the `native` permission. Submit the verified `-native.zip` to the Marketplace, never the repository's `plugin/` folder, which is the classic package. See the [release steps](../CONTRIBUTING.md#维护者发布流程). For public macOS distribution without Gatekeeper prompts, configure Apple Developer ID signing and notarization secrets in repository settings.
+The version of the package comes from [VERSION](VERSION), and the release tag must be `v` plus that version. The engine has a version of its own. [engine.json](engine.json) locks its four released files and a fingerprint of its sources (`engine.cpp`, `inputs.sha256`, `dev/build-engine.py`). While these stay the same, the workflow skips the build and the package links to the files of the older release. Kettu compares SHA-256 hashes, so users who have that engine do not download it again.
+
+```bash
+node dev/engine.mjs status                 # does the next release build or reuse the engine?
+node dev/engine.mjs new                    # raise native/VERSION first; the next release builds an engine
+node dev/engine.mjs lock <programs.json>   # after that release is public, lock its files
+node dev/engine.mjs same                   # the sources changed, for example in a comment, but the engine stays
+```
+
+A release whose engine is locked must stay public with its files unchanged. To build a new engine, use `.github/workflows/build-engine.yml` to compile, verify (96/96 WordPiece parity, cached batch parity, Linux GLIBC ceiling, macOS post-tar `codesign --verify --deep --strict`), attest (`actions/attest-build-provenance`), and package all 4 platform archives + `programs.json` for Kettu Marketplace release. The draft release is bound to the commit of the run and also holds the classic package without the `native` permission. Submit the verified `-native.zip` to the Marketplace, never the repository's `plugin/` folder, which is the classic package. See the [release steps](../CONTRIBUTING.md#维护者发布流程). For public macOS distribution without Gatekeeper prompts, configure Apple Developer ID signing and notarization secrets in repository settings.

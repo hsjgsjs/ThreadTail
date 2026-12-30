@@ -5,8 +5,10 @@ import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { SOURCES, checkPrograms, engineMode, fingerprint, lockedEngine } from '../dev/engine.mjs'
 import { localPlugin, runTargetFor } from '../dev/package-engine.mjs'
-import { CLASSIC_VERSION, NATIVE_VERSION, checkVersions, notes, older, publishDraft, releaseTag, verifyPackage } from '../dev/release.mjs'
+import { CLASSIC_VERSION, NATIVE_VERSION, checkVersions, notes, publishDraft, releaseTag, verifyPackage } from '../dev/release.mjs'
+import { older } from '../dev/versions.mjs'
 
 const root = path.resolve(import.meta.dirname, '..')
 const text = name => readFileSync(path.join(root, name), 'utf8')
@@ -65,23 +67,74 @@ test('the check of a package tells the classic folder from the native one and co
       writeFileSync(path.join(folder, 'sh.kettu/main.js'), source)
     }
     put(programs)
-    assert.equal(verifyPackage('native', folder, tmp), NATIVE_VERSION)
+    // A new engine, whose files belong to the release of this very version.
+    const built = { version: NATIVE_VERSION, source: null, programs: null }
+    const verify = (engine = built, assets = tmp) => verifyPackage('native', folder, assets, engine)
+    assert.equal(verify(), NATIVE_VERSION)
     assert.equal(verifyPackage('classic', path.join(root, 'plugin')), CLASSIC_VERSION)
     // Publishing plugin/ from the repository instead of the assembled package is the mistake to catch.
     assert.throws(() => verifyPackage('native', path.join(root, 'plugin')), /classic plugin\/ folder/)
     assert.throws(() => verifyPackage('classic', folder), /classic version/)
     put(programs.slice(1))
-    assert.throws(() => verifyPackage('native', folder), /darwin\/arm64/)
+    assert.throws(() => verify(), /darwin\/arm64/)
     put(programs.map(p => ({ ...p, url: p.url.replace(TAG, 'v1.0.0') })))
-    assert.throws(() => verifyPackage('native', folder), /outside of release/)
+    assert.throws(() => verify(), /outside of release/)
     put(null)
-    assert.throws(() => verifyPackage('native', folder))
+    assert.throws(() => verify())
+    // An engine of an older release is fine exactly as it was locked. A rebuilt one has another hash.
+    const old = programs.map(p => ({ ...p, url: p.url.replace(TAG, 'v2.0.0') }))
+    const locked = { version: '2.0.0', source: 'any', programs: old }
+    put(old)
+    assert.equal(verify(locked), NATIVE_VERSION)
+    assert.throws(() => verify({ ...locked, programs: null }), /version of its package/)
+    put(old.map((p, i) => i ? p : { ...p, sha256: 'c'.repeat(64) }))
+    assert.throws(() => verify(locked), /differ from native\/engine\.json/)
+    put(programs)
+    assert.throws(() => verify(locked), /outside of release v2\.0\.0/)
     put(programs)
     writeFileSync(path.join(tmp, 'threadtail-rank-linux-x64.tar.gz'), 'other content of any size')
-    assert.throws(() => verifyPackage('native', folder, tmp), /differs from the manifest/)
+    assert.throws(() => verify(), /differs from the manifest/)
   } finally {
     rmSync(tmp, { recursive: true, force: true })
   }
+})
+
+test('a release reuses the locked engine until its sources change, and never guesses', () => {
+  // What the repository holds right now has to be releasable.
+  assert.ok(['build', 'reuse'].includes(engineMode()))
+  const repo = JSON.parse(text('plugin/plugin.json')).repository
+  const programs = [['darwin', 'arm64'], ['linux', 'arm64'], ['linux', 'x64'], ['win32', 'x64']].map(([platform, arch]) => ({
+    platform, arch, url: `${repo}/releases/download/v2.1.0/${platform}-${arch}.zip`, sha256: 'a'.repeat(64), size: 1, run: 'x' }))
+  const locked = { version: '2.1.0', source: 'same', programs }
+  assert.equal(engineMode(locked, '2.1.0', 'same'), 'reuse')
+  assert.equal(engineMode(locked, '2.2.0', 'same'), 'reuse')
+  assert.throws(() => engineMode(locked, '2.2.0', 'changed'), /engine\.mjs new/)
+  assert.throws(() => engineMode(locked, '2.0.0', 'same'), /newer than the native package/)
+  const pending = { version: '2.2.0', source: null, programs: null }
+  assert.equal(engineMode(pending, '2.2.0', 'any'), 'build')
+  // Released, but nobody locked it: building again would cost every user a download.
+  assert.throws(() => engineMode(pending, '2.3.0', 'any'), /never locked/)
+  // One release holds all four.
+  assert.throws(() => checkPrograms([...programs.slice(1), { ...programs[0], url: programs[0].url.replace('v2.1.0', 'v2.0.0') }], '2.1.0'), /outside of release/)
+  assert.throws(() => checkPrograms([...programs.slice(1), { ...programs[0], url: programs[0].url + '?x' }], '2.1.0'), /outside of release/)
+  // Only what goes into the engine counts, and line endings do not.
+  const seen = []
+  const plain = fingerprint(name => { seen.push(name); return 'a\nb\n' })
+  assert.deepEqual(seen, SOURCES)
+  assert.equal(fingerprint(() => 'a\r\nb\r\n'), plain)
+  assert.notEqual(fingerprint(name => name.endsWith('.cpp') ? 'other' : 'a\nb\n'), plain)
+})
+
+test('the release notes say when the engine is an older one', () => {
+  assert.match(notes({ ...lockedEngine(), version: '2.0.0', programs: [] }), /沿用 v2\.0\.0[^]*still the one of v2\.0\.0/)
+  assert.match(notes({ version: NATIVE_VERSION, source: null, programs: null }), /threadtail-rank-/)
+})
+
+test('a release that reuses the engine builds and publishes none', () => {
+  const workflow = text('.github/workflows/build-engine.yml')
+  assert.match(workflow, /\n  build:\n    needs: resolve\n    if: needs\.resolve\.outputs\.engine == 'build'\n/)
+  assert.match(workflow, /needs\.build\.result == 'skipped' && needs\.resolve\.outputs\.engine == 'reuse'/)
+  assert.equal(workflow.match(/if \[ "\$ENGINE" = build \]; then engines=/g)?.length, 2)
 })
 
 /** A repository with a tag and releases. It acts on the commands as the real CLI would. */

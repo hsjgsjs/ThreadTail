@@ -1,3 +1,5 @@
+# The engine has a version of its own in native/engine.json. While its sources stay the same, `build` is
+# skipped and the package links to the engine of an older release, which users then need not download again.
 name: Build On-Device Engine (4 Platforms)
 
 on:
@@ -6,7 +8,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: 'Release tag used in manifest download URLs. Must be "v" + native/VERSION'
+        description: 'Release tag. Must be "v" + native/VERSION'
         required: true
         default: 'v2.1.0'
       publish_release:
@@ -21,13 +23,14 @@ jobs:
   # The tag may be typed by hand. It reaches scripts through the environment only, and the other jobs
   # use the checked output of this one.
   resolve:
-    name: Check the release tag and both versions
+    name: Check the release tag, the versions and the engine
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       version: ${{ steps.tag.outputs.version }}
       classic: ${{ steps.tag.outputs.classic }}
+      engine: ${{ steps.tag.outputs.engine }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -43,6 +46,7 @@ jobs:
 
   build:
     needs: resolve
+    if: needs.resolve.outputs.engine == 'build'
     name: Build ${{ matrix.platform }}-${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
@@ -246,6 +250,10 @@ jobs:
   assemble:
     name: Assemble both packages & validate them
     needs: [resolve, build]
+    # A skipped build is fine only when the engine is reused. A failed one never is.
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' &&
+      (needs.build.result == 'success' || (needs.build.result == 'skipped' && needs.resolve.outputs.engine == 'reuse'))
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     # Two runs must not fill the same draft at once.
@@ -258,6 +266,7 @@ jobs:
       TAG: ${{ needs.resolve.outputs.tag }}
       VER: ${{ needs.resolve.outputs.version }}
       CLASSIC: ${{ needs.resolve.outputs.classic }}
+      ENGINE: ${{ needs.resolve.outputs.engine }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -273,12 +282,18 @@ jobs:
           python-version: '3.12'
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        if: needs.resolve.outputs.engine == 'build'
         with:
           pattern: engine-*
           path: release-assets
           merge-multiple: true
 
-      - name: Build programs.json, run tests, and validate the 4-platform native package
+      - name: Fetch the locked engine and compare its hashes
+        if: needs.resolve.outputs.engine == 'reuse'
+        run: node dev/engine.mjs fetch release-assets
+
+      - name: Build programs.json from the new engines
+        if: needs.resolve.outputs.engine == 'build'
         run: |
           set -euo pipefail
           python3 - <<'PY'
@@ -290,6 +305,10 @@ jobs:
           open('release-assets/programs.json', 'w', encoding='utf-8').write(json.dumps(entries, indent=2) + '\n')
           print(json.dumps(entries, indent=2))
           PY
+
+      - name: Run tests and validate the 4-platform native package
+        run: |
+          set -euo pipefail
           node --test test/*.test.mjs
           node dev/package-engine.mjs --release release-assets/programs.json dist/threadtail-v2-release --force --version "$VER"
           (cd dist/threadtail-v2-release && zip -rq "../../release-assets/threadtail-${VER}-native.zip" .)
@@ -309,7 +328,11 @@ jobs:
           set -euo pipefail
           node dev/eval.mjs dist/threadtail-v2-release --check
           node dev/eval.mjs dist/threadtail-v2-release --enhanced --engine release-assets/threadtail-rank-linux-x64.tar.gz --check
-          (cd release-assets && sha256sum threadtail-rank-* "threadtail-${VER}-native.zip" "threadtail-${CLASSIC}.zip" > SHA256SUMS.txt)
+          # Lists what this release holds. A reused engine stays in the release it came from.
+          cd release-assets
+          engines=()
+          if [ "$ENGINE" = build ]; then engines=(threadtail-rank-*); fi
+          sha256sum "${engines[@]}" "threadtail-${VER}-native.zip" "threadtail-${CLASSIC}.zip" > SHA256SUMS.txt
 
       - name: Upload assembled release bundle artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -332,10 +355,11 @@ jobs:
           TAG_INPUT: ${{ needs.resolve.outputs.tag }}
         run: |
           set -euo pipefail
+          engines=()
+          if [ "$ENGINE" = build ]; then engines=(release-assets/threadtail-rank-* release-assets/programs.json); fi
           node dev/release.mjs publish \
-            release-assets/threadtail-rank-* \
+            "${engines[@]}" \
             "release-assets/threadtail-${VER}-native.zip" \
             "release-assets/threadtail-${CLASSIC}.zip" \
             "release-assets/threadtail-${CLASSIC}.zip.sha256" \
-            release-assets/programs.json \
             release-assets/SHA256SUMS.txt
