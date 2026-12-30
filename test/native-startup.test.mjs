@@ -210,6 +210,22 @@ test('waiting and scoring share one limit, and a late answer reaches no other me
   assert.deepEqual(third.ids, scored)
 })
 
+test('a busy engine cannot pass a character-only guess through to another chat', async () => {
+  const state = { notes: Object.fromEntries(all.map(n => [n.id, n])) }
+  const { p, requests, ready, answer } = bench({
+    state, sessions: all.map(n => chat(n.id, n.title)), settings: { keepCount: 100 },
+  })
+  const first = await open(p)
+  await ready()
+  const other = await open(p, 'other', '种的菜只长叶子')
+  assert.ok(other.done)
+  assert.equal(other.hint, '')
+  assert.equal(requests.length, 1)
+  await answer()
+  assert.ok(first.done)
+  assert.equal(other.hint, '')
+})
+
 test('switching off while a message waits sends nothing, whenever the worker gets ready', async () => {
   const off = {
     'local model': (p) => setting(p, 'localModel', 'off'),

@@ -18,7 +18,9 @@ This page holds the complete reference for recall rules, manual summary batches,
 
 ### Boundaries & Details
 
-- **Chinese-only semantic matching & two modes:** Semantic paraphrase matching currently supports Chinese only (best with summaries and keywords enabled); English words and technical names match literally. The native build bundles an optional **23 MB on-device Chinese semantic model** (off by default at 0 extra RAM, switchable anytime on the home page): when enabled (~50 MB RAM while active), it scores Chinese first turns locally for stronger paraphrase and title-only recall, makes no network calls, writes no disk index, and exits after 5 minutes idle or upon privacy cleanup. Supported on **Linux (x64/arm64)**, **Apple Silicon macOS 14+**, and **Windows (x64)**; Intel Macs automatically use classic pure-JS mode. On macOS, first launch may require allowing the app once in **System Settings › Privacy & Security**, then clicking retry on the home page.
+For long Chinese questions that share only scattered characters with a past chat, ThreadTail checks the title and compares other candidates before suggesting it. If the enabled engine is busy, times out or fails to start, only matches supported by shared terms can appear. Weak matches show only a title and ID. Paraphrases may be missed in these cases. Use `[recall]` to search explicitly.
+
+- **Chinese-only semantic matching & two modes:** Semantic paraphrase matching currently supports Chinese only (best with summaries and keywords enabled); English words and technical names match literally. The native build bundles an optional **23 MB on-device Chinese semantic model** (off by default at 0 extra RAM, switchable anytime on the home page): when enabled (~50 MB RAM while active), it scores Chinese first turns locally for stronger paraphrase and title-only recall, makes no network calls and stores note vectors locally. The worker exits after 5 idle minutes following a query, 30 seconds after a background run, or 2 minutes after repeated runs. Supported on **Linux (x64/arm64)**, **Apple Silicon macOS 14+**, and **Windows (x64)**; Intel Macs automatically use classic pure-JS mode. On macOS, first launch may require allowing the app once in **System Settings › Privacy & Security**, then clicking retry on the home page.
 - **Cross-agent hints & reading original turns:** Matched chats from another agent label their source agent. Reading original turns by ID (`read_session_history`) requires **Kettu’s built-in MCP** to be enabled for the target agent; when off, the agent still sees titles, source labels, and available summaries, but cannot fetch original turns.
 - **Local matching before summaries are ready:** For recent chats still within the 15-minute idle wait or paused by the daily limit, ThreadTail keeps a small set of redacted topical terms in memory only during the current Kettu run for local first-turn and `[recall]` matching—never persisted to disk, never sent to a model, and never attached as excerpts (titles and IDs only). They clear once a summary is written, cleared, or forgotten.
 - **Mid-chat follow-ups:** On by default when **Match the topic** is enabled, matching titles first; when summaries are enabled and a turn aligns with a chat’s title with multiple independent matches in its up-to-date summary, it can also supply one title and ID (still without attaching summaries, generated keywords, or in-memory local cues). A bare “continue” or semantic similarity alone will not trigger a follow-up; pausing the current task skips just that message. If the first turn showed only an unconfirmed weak title guess, one explicit back-reference mid-chat can still confirm it. Turning off follow-ups keeps `[recall]` available; turning off **Chat recall** disables all hints.
@@ -38,18 +40,18 @@ Requires **Kettu 0.1.109** or later. No project is selected on first install.
 
 ### Which Package to Install
 
-[GitHub Releases](https://github.com/hsjgsjs/ThreadTail/releases) offers two packages for the 2.0.0 release. They share one internal name, so install only one:
+[GitHub Releases](https://github.com/hsjgsjs/ThreadTail/releases) lists both packages under v2.1.0. They share one internal name, so install only one:
 
-- **`threadtail-2.0.0-native.zip` (native build):** Asks for `native` in addition to the five basic permissions, to run the optional on-device model. This is also the build meant for the Marketplace.
-- **`threadtail-1.9.6.zip` (classic build):** No `native` permission and no on-device model. Recall, summaries, and redaction fixes are the same.
+- **`threadtail-2.1.0-native.zip` (native build):** Asks for `native` in addition to the five basic permissions, to run the optional on-device model. This is also the build meant for the Marketplace.
+- **`threadtail-1.9.7.zip` (classic build):** No `native` permission and no on-device model. Both packages use the same classic matching, summaries, and redaction.
 
-When an older version updates to 2.0.0, Kettu waits for you to accept the new permission. If you decline, the installed version stays as it is and does **not** receive these fixes. To get them without `native`, disable the old version and install the classic ZIP yourself, then review your projects and settings.
+Upgrading the native build from 2.0.0 requires no new permissions. When switching from classic to native, Kettu asks you to approve `native`. To stay on classic, install the classic ZIP and review your projects and settings.
 
 ### Deletion & Cleanup
 
 - Deleting a Kettu chat removes its local title, summary, and keywords when you open the plugin page or at the next background wake (normally every 10 minutes).
 - Archived chats stay out of hints and follow retention settings. Cleanup makes no model calls.
-- With the on-device model on, this cleanup also ends its process and the note text it holds in memory. So do expired notes, bulk pruning, and chats moved to another project. When a new chat merely rolls a single oldest note over the retention count limit (with settings unchanged), the worker drops and wipes that evicted note from its in-memory cache and confirms the remaining count, falling back to stopping the process on any doubt. The next new chat starts it again. A temporary read error in Kettu never deletes anything.
+- When enabled, the local worker fills missing vectors after summaries and on background wakes at no extra model cost. Up to 300 authorized note vectors survive restarts. Queries and vectors derived from temporary terms are never stored in this cache. Forgetting a note, clearing summaries, switching off a field, deselecting a project, expiry and confirmed deletion or migration remove affected vectors. Turning enhancement off clears the cache and stops the worker. Temporary read failures do not remove notes.
 - You can forget any note, clear all summaries and keywords, or deselect a project at any time (requests already sent cannot be recalled).
 
 ## Manual Summaries & Cost Control
@@ -76,7 +78,7 @@ To control initial usage yourself, keep **Write summaries** on and set **Summari
 | `models.ask` | Call your configured light model for one-line summaries and local keywords |
 | `prompt.attach` | Attach initial, follow-up, and manual recall hints to the current chat |
 | `background` | Check idle chats, prune expired notes, and clean up deleted chat notes every 10 minutes |
-| `native` (native build only) | Run the optional 23 MB on-device Chinese semantic worker (off by default; no network or disk index; stops after 5 min idle or on cleanup) |
+| `native` (native build only) | Run the optional 23 MB on-device Chinese semantic worker (off by default, no network requests, local note vector storage, exits on idle) |
 
 The pure-JS build requests **no** direct network, file-system, or command-execution permissions; the native build requests only `native` in addition for the optional offline worker above. Static Chinese vector attribution and native third-party notices are in [THIRD_PARTY_NOTICES.txt](../plugin/THIRD_PARTY_NOTICES.txt) and [native/README.md](../native/README.md).
 

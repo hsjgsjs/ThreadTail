@@ -8,7 +8,7 @@ on:
       release_tag:
         description: 'Release tag used in manifest download URLs. Must be "v" + native/VERSION'
         required: true
-        default: 'v2.0.0'
+        default: 'v2.1.0'
       publish_release:
         description: 'Create/update a DRAFT GitHub Release that is bound to the commit of this run'
         type: boolean

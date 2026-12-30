@@ -2,6 +2,7 @@
 """Cross-platform build & verification script for ThreadTail's on-device CPU semantic worker.
 Supports Linux (x64/arm64 -> .tar.gz), macOS (arm64 -> .app in .tar.gz), and Windows (x64 -> .zip).
 Takes SHA-256 pinned inputs with zero network access during compilation."""
+import base64
 import gzip
 import hashlib
 import json
@@ -10,6 +11,7 @@ import platform
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -28,6 +30,9 @@ MAC_BUNDLE = 'ThreadTailRank.app'
 PACKAGE_VERSION = (NATIVE / 'VERSION').read_text(encoding='utf-8').strip()
 MAC_MIN_VERSION = '14.0'
 WIN_CRT_DLLS = ('msvcp140.dll', 'msvcp140_1.dll', 'vcruntime140.dll', 'vcruntime140_1.dll')
+# Bump cls-v1 if the worker changes its tokenization, pooling or normalization.
+REVISION = hashlib.sha256(('cls-v1:' + VERSION + ':' + (NATIVE / 'inputs.sha256').read_text()).encode()).hexdigest()[:16]
+WELCOME = dict(ready=True, embed=True, dim=512, fmt='q16', modelRevision=REVISION)
 
 
 def verify_inputs(folder: Path):
@@ -116,10 +121,36 @@ def check_tokens(tok: Tokenizer, exe: Path):
     print(f'Token IDs agree on {len(cases)} synthetic inputs')
 
 
+def check_embed_parity(exe, queries, docs):
+    trial = [{'id': 1, 'embed': queries + docs}, {'id': 2, 'forget': docs}]
+    trial.extend({'id': i + 3, 'q': q, 'docs': docs} for i, q in enumerate(queries))
+    invalid = [[], [''], [123], ['a' * 2049], ['x'] * 102]
+    trial.extend({'id': 50, 'embed': bad} for bad in invalid)
+    trial.extend([{'id': 51, 'embed': [queries[0]]}, {'id': 52, 'embed': docs[::-1]}])
+    payload = ''.join(json.dumps(x, ensure_ascii=False) + '\n' for x in trial)
+    lines = subprocess.check_output([str(exe)], input=payload.encode(), timeout=60).splitlines()
+    ready, first, dropped, *rest = map(json.loads, lines)
+    assert ready == WELCOME and first['id'] == 1 and dropped == dict(id=2, forgot=0, cached=0)
+    vecs = first['vecs']
+    assert len(vecs) == len(queries) + len(docs)
+    assert rest[len(queries):-2] == [None] * len(invalid)
+    assert rest[-2] == dict(id=51, vecs=vecs[:1]) and rest[-1] == dict(id=52, vecs=vecs[len(queries):][::-1])
+    vectors = [struct.unpack('<512h', base64.b64decode(v, validate=True)) for v in vecs]
+    error = 0
+    for i, q in enumerate(vectors[:len(queries)]):
+        assert rest[i]['id'] == i + 3
+        for d, score in zip(vectors[len(queries):], rest[i]['scores'], strict=True):
+            approx = sum(a * b for a, b in zip(q, d)) / 32767**2
+            error = max(error, abs(round(approx, 5) - score))
+    print(f'q16 parity: {len(queries) * len(docs)} pairs, max score error {error:.6f}')
+    assert error < 1e-4
+
+
 def check_worker(exe: Path):
     corpus = load_recall_corpus()
     docs = [' '.join(n[f] for f in ('title', 'summary', 'words') if n.get(f)) for n in corpus['notes'][:30]]
     queries = [q['text'] for q in corpus['queries'][:15]]
+    check_embed_parity(exe, queries, docs)
 
     trial = (
         json.dumps({'id': 1, 'q': '登录失败', 'docs': ['导出表格', '登录失败']}, ensure_ascii=False)
@@ -129,14 +160,14 @@ def check_worker(exe: Path):
     ).encode('utf-8')
     got_raw = subprocess.check_output([str(exe)], input=trial, timeout=25).decode('utf-8').splitlines()
     got = [json.loads(line) for line in got_raw]
-    if got[0] != {'ready': True} or got[1]['id'] != 1 or not (got[1]['scores'][1] > got[1]['scores'][0]):
+    if got[0] != WELCOME or got[1]['id'] != 1 or not (got[1]['scores'][1] > got[1]['scores'][0]):
         raise ValueError(f'Unexpected worker reply: {got[:2]}')
     if got[2] is not None or got[3] != {'id': 2, 'scores': got[1]['scores'], 'cached': 2}:
         raise ValueError(f'Unexpected worker recovery/cache reply: {got[2:]}')
 
     proc = subprocess.Popen([str(exe)], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert proc.stdin and proc.stdout
-    assert json.loads(proc.stdout.readline().decode('utf-8')) == {'ready': True}
+    assert json.loads(proc.stdout.readline().decode('utf-8')) == WELCOME
 
     t0 = time.perf_counter()
     proc.stdin.write((json.dumps({'id': 1, 'q': queries[0], 'docs': docs}, ensure_ascii=False) + '\n').encode('utf-8'))
@@ -431,6 +462,7 @@ def main():
         work.mkdir()
         stage.mkdir()
         boundaries(tok, work / 'boundaries.h')
+        (work / 'model-revision.h').write_text(f'constexpr char MODEL_REVISION[] = "{REVISION}";\n')
 
         if sys.platform == 'linux':
             build_linux(inputs, stage, work, tok)

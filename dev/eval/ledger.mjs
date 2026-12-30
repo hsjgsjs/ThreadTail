@@ -29,6 +29,15 @@ export class Ledger {
   ask(line) {
     const request = JSON.parse(line)
     this.lines.push(line)
+    if (Array.isArray(request.embed)) {
+      // cold-open issues foreground requests only. The query comes first.
+      return { fresh: request.embed.slice(1), gone: [], answer: reply => {
+        const valid = reply?.id === request.id && Array.isArray(reply.vecs) &&
+          reply.vecs.length === request.embed.length && reply.vecs.every(v => typeof v === 'string' && v.length === 1368)
+        if (!valid) this.faults.push('向量响应与请求不符')
+        return valid
+      } }
+    }
     if (typeof request.q === 'string' && Array.isArray(request.docs)) {
       const fresh = []
       for (const text of request.docs) {

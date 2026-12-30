@@ -55,7 +55,10 @@
   let trimmable = false
   /** `preferenceRevision` when this worker was started. */
   let startRevision = 0
-  /** @type {{ id: number, docTexts: string[], settled: boolean, finish: (scores: number[] | null) => void, detach: () => void } | null} */
+  const cache = createVectorCache(documentText)
+  let model = ''
+  let legacy = false
+  /** @type {{ id: number, background: boolean, finish: (scores: number[] | null) => void, receive: (message: any) => void } | null} */
   let pending = null
 
   async function localSettingMode() {
@@ -100,6 +103,8 @@
   function reset() {
     clearTimeout(idle)
     ready = requested = false
+    model = ''
+    foregroundUntil = 0
     warmedDocs.clear()
     held.clear()
     for (const { timer } of trims.values()) clearTimeout(timer)
@@ -150,6 +155,7 @@
    * @param {State} state */
   trimLocal = (state) => {
     if (!requested && !launched) return
+    if (model) return // No legacy LRU. The caller also removes the entry in both JS tiers.
     if (!ready || !trimmable || startRevision !== preferenceRevision || held.size > MAX_WARMED_TRACK) return void stop()
     // What a note that is still there said before a new title or summary goes as well. With nothing to drop
     // the count is still compared.
@@ -164,11 +170,18 @@
     kettu.call('native.send', { id, forget: texts }).catch(() => { if (trims.has(id)) void stop() })
   }
 
-  function keepAlive() {
+  function keepAlive(until = Date.now() + IDLE_MS) {
     clearTimeout(idle)
-    idle = setTimeout(() => {
+    const mine = life
+    const expire = () => {
+      if (life !== mine) return
+      if (pending || foreground) {
+        idle = setTimeout(expire, 1000)
+        return
+      }
       void stop()
-    }, IDLE_MS)
+    }
+    idle = setTimeout(expire, Math.max(0, Math.max(until, foregroundUntil) - Date.now()))
   }
 
   /** Whether the worker may run now: chosen, of use with the current settings, and with a project to serve.
@@ -260,12 +273,17 @@
 
   /** The worker is ready: after a start of ours, or because the user started it on Kettu's page of this
    * plugin once ours had failed. That one is taken over as if it were ours, or ended if it may not run. */
-  async function welcome() {
+  async function welcome(/** @type {any} */ message) {
     // A worker that is being stopped may still have said so.
     if (stopPromise) return
     const adopted = !requested
     const mine = adopted ? ++life : life
     if (adopted) startRevision = preferenceRevision
+    model = message.embed === true && message.dim === 512 && message.fmt === 'q16' &&
+      typeof message.modelRevision === 'string' && /^[a-zA-Z0-9._-]{1,128}$/.test(message.modelRevision)
+      ? message.modelRevision : ''
+    legacy = !model
+    if (model) cache.bind(model)
     requested = ready = launched = true
     trouble = ''
     retryAfter = 0
@@ -277,7 +295,7 @@
   }
 
   kettu.on('native.message', async ({ message }) => {
-    if (message && typeof message === 'object' && 'ready' in message && message.ready === true) return welcome()
+    if (message && typeof message === 'object' && 'ready' in message && message.ready === true) return welcome(message)
     if (!requested) return
     // Worker replies `null` when a request fails JSON/size validation: fail this single call
     // immediately without killing the worker or imposing a 60s cooldown.
@@ -295,11 +313,7 @@
       if (!('forgot' in message && 'cached' in message) || message.forgot !== trim.forgot || message.cached !== trim.cached) void stop()
       return
     }
-    if (pending && message.id === pending.id) {
-      trimmable = 'cached' in message && Number.isInteger(message.cached)
-      const ok = Array.isArray(message.scores) && message.scores.every((x) => typeof x === 'number' && Number.isFinite(x))
-      pending.finish(ok ? message.scores : null)
-    }
+    if (pending && message.id === pending.id) pending.receive(message)
   })
 
   kettu.on('native.exited', ({ outcome }) => {
@@ -332,7 +346,11 @@
 
   kettu.on('settings.changed', async ({ key, value }) => {
     // What was allowed into the worker before may not stay there. The next chat starts a new one.
-    if (['attachSummary', 'matchKeywords', 'summarize'].includes(key) && value === false) return stop()
+    if (['attachSummary', 'matchKeywords', 'summarize'].includes(key) && value === false) {
+      const forbidden = key === 'summarize' ? 6 : key === 'matchKeywords' ? 4 : 2
+      await Promise.all([cache.invalidate((_, row) => !!(row.f & forbidden)), stop()])
+      return
+    }
     if (!['attach', 'adaptive', 'semantic', 'onlyRelated', 'localModel'].includes(key)) return
     if (key === 'localModel') {
       const enabled = await isLocalEnabled()
@@ -340,7 +358,8 @@
       if (enabled) {
         retryAfter = 0
         await warmIfEnabled()
-      } else await stop()
+        backfill()
+      } else await disableLocal()
       await kettu.call('views.refresh', { view: 'home' }).catch(() => {})
       return
     }
@@ -366,6 +385,8 @@
     ])
     shown = status()
     if (shown === 'idle' && state.noEngine) shown = 'unsupported'
+    if (cache.incomplete) return [{ type: 'notice', tone: 'warning',
+      text: zh ? '本机向量缓存清理未完成，将重试。' : 'Local vector cleanup incomplete. Will retry.' }]
     if (!semanticOn || strictOn) return []
 
     const enabled = settingMode === 'on' || (settingMode === 'ask' && state.localMode === 'on')
@@ -379,8 +400,8 @@
           tone: 'info',
           title: zh ? '此电脑不支持本地语义引擎' : 'No local semantic engine for this computer',
           text: (zh
-            ? '安装包里没有适用于当前系统或处理器的引擎，目前支持 Linux (x64/arm64)、Apple Silicon Mac 与 Windows (x64)。本地语义增强未启动，正在使用原版极简模式，0 额外内存，其他功能不受影响。'
-            : 'This package has no engine for the current system or processor. Linux (x64/arm64), Apple Silicon Macs and Windows (x64) are supported. Semantic enhancement is not running. Classic matching is in use with 0 extra RAM, and everything else works as usual.') +
+            ? '安装包里没有适用于当前系统或处理器的引擎，目前支持 Linux (x64/arm64)、Apple Silicon Mac 与 Windows (x64)。本地语义增强未启动，正在使用原版极简模式，其他功能不受影响。'
+            : 'This package has no engine for the current system or processor. Linux (x64/arm64), Apple Silicon Macs and Windows (x64) are supported. Semantic enhancement is not running. Classic matching is in use, and everything else works as usual.') +
             (locked ? (zh ? '可在插件设置的「本地召回模式」中改为原版极简模式。' : ' You can set “Local recall mode” to Classic in plugin settings.') : ''),
           ...(locked ? {} : { actions: [{ id: 'localModeOff', label: zh ? '切换为原版极简模式' : 'Switch to classic mode', primary: true }] }),
         },
@@ -396,10 +417,10 @@
           title: zh ? '本地语义引擎未能启动' : 'Local semantic engine could not start',
           text: trouble === 'down'
             ? zh
-              ? '本地引擎短时间内多次意外退出，Kettu 已暂停它。当前使用原版纯 JS 匹配（0 额外内存）。请在 Kettu 的插件详情页手动启动，成功后会自动接回。'
-              : 'The local engine kept ending, so Kettu holds it down. Classic pure-JS matching is active (0 extra RAM). Start it on this plugin’s page in Kettu, and it is picked up again automatically.'
+              ? '本地引擎短时间内多次意外退出，Kettu 已暂停它。当前使用原版纯 JS 匹配。请在 Kettu 的插件详情页手动启动，成功后会自动接回。'
+              : 'The local engine kept ending, so Kettu holds it down. Classic pure-JS matching is active. Start it on this plugin’s page in Kettu, and it is picked up again automatically.'
             : zh
-              ? '本地引擎启动失败或在就绪前退出，当前已自动回退为原版纯 JS 匹配（0 额外内存），不会反复自动重试。若在 macOS 上被系统拦截，请在「系统设置 › 隐私与安全性」放行后点下方重试。也可在 Kettu 的插件详情页手动启动，成功后会自动接回。'
+              ? '本地引擎启动失败或在就绪前退出，当前已自动回退为原版纯 JS 匹配，不会反复自动重试。若在 macOS 上被系统拦截，请在「系统设置 › 隐私与安全性」放行后点下方重试。也可在 Kettu 的插件详情页手动启动，成功后会自动接回。'
               : 'The local engine did not start or exited before becoming ready. Classic pure-JS matching is active with no repeated auto-retries. On macOS, allow the app in System Settings › Privacy & Security, then retry below. You can also start it on this plugin’s page in Kettu, and it is picked up automatically.',
           actions: [
             ...(!locked
@@ -421,8 +442,8 @@
           tone: 'info',
           title: zh ? '首次使用：选择本地召回模式' : 'First-time setup: Choose recall mode',
           text: zh
-            ? '可选启用内置 23 MB 中文语义模型，提升中文口语换说法与纯标题召回（如旧会话《登录接口限流》，直接问「接口老是被人刷怎么办」也能命中）。开启约占 50 MB 内存，空闲 5 分钟自动释放，不联网、不落盘；仅对中文首句生效。\n更在意零额外内存可选「原版极简模式」（不启动本地进程）。未选前默认关闭，随时可切换。'
-            : 'Optional 23 MB on-device Chinese semantic model improves Chinese paraphrase and title-only recall (~50 MB RAM while active, freed after 5 min idle; no network or disk index). Applies to Chinese first turns only; English still matches literally.\nPrefer zero extra RAM? Choose Classic mode (worker never starts). Off until chosen; switch anytime.',
+            ? '可选启用内置 23 MB 中文语义模型，提升中文口语换说法与纯标题召回（如旧会话《登录接口限流》，直接问「接口老是被人刷怎么办」也能命中）。仅对中文首句生效。运行时约占 50 MB 内存，空闲自动退出。会在本机后台补算并保存笔记向量，不联网，关闭增强时清除。\n更在意零额外内存可选「原版极简模式」（不启动本地进程）。未选前默认关闭，随时可切换。'
+            : 'Optional 23 MB on-device Chinese semantic model improves Chinese paraphrase and title-only recall (~50 MB while active, exits on idle, no network access). Note vectors are computed in the background and stored locally until removed or switched off. Applies to Chinese first turns only; English still matches literally.\nPrefer zero extra RAM? Choose Classic mode (worker never starts). Off until chosen; switch anytime.',
           actions: [
             {
               id: 'localModeOn',
@@ -448,14 +469,14 @@
           : shown === 'cooling'
             ? zh ? '引擎刚才意外退出，暂用原版匹配，约 1 分钟后随新会话重试' : 'the engine ended unexpectedly, with classic matching until a new chat retries in about a minute'
             : shown === 'idle'
-              ? zh ? '引擎当前未运行（0 额外内存），会随已勾选项目的新会话启动' : 'the engine is not running (0 extra RAM) and starts with the next chat in a selected project'
+              ? zh ? '引擎当前未运行，已勾选项目的新会话或后台补算会启动它' : 'the engine is idle and starts for a new chat or local indexing in a selected project'
               : ''
     const statusText = enabled
       ? waits
         ? zh ? `已选择本地语义增强，${waits}` : `Local semantic enhancement chosen; ${waits}`
         : zh
-          ? '已开启本地语义增强（仅中文首句，约 50 MB 内存，空闲 5 分钟自动释放）'
-          : 'Local semantic enhancement on (Chinese first turns only, ~50 MB RAM, freed after 5 min idle)'
+          ? '已开启本地语义增强（仅中文首句，运行约 50 MB，空闲退出，笔记向量保存在本机）'
+          : 'Local semantic enhancement on (Chinese first turns only, ~50 MB while active, note vectors saved locally)'
       : zh
         ? '原版极简模式（0 额外内存，不启动本地模型进程）'
         : 'Classic lightweight mode (0 extra RAM, worker never starts)'
@@ -469,8 +490,8 @@
             ? `当前已在插件设置「本地召回模式」中固定为：${statusText}。如需改为首页切换，请在插件设置中切回「跟随插件首页选择」。`
             : `Currently locked in plugin settings (“Local recall mode”): ${statusText}. Set it back to “Choose on home page” in settings to toggle here.`
           : zh
-            ? `当前状态：${statusText}。切换立即生效，关闭后会立刻退出本地进程并释放全部内存。`
-            : `Current mode: ${statusText}. Switching takes effect immediately; turning off stops the worker and releases all memory.`,
+            ? `当前状态：${statusText}。笔记向量会在本机保存，关闭增强后清除并停止进程。`
+            : `Current mode: ${statusText}. Note vectors are stored locally. Turning off clears them and stops the worker.`,
       },
     ]
     if (!locked) {
@@ -499,7 +520,7 @@
     if (trouble === 'unsupported') return zh ? '此电脑不支持本地语义引擎，继续使用原版极简模式。' : 'No local engine for this computer. Classic matching stays in use.'
     if (trouble) return zh ? '本地语义引擎未能启动，暂用原版匹配。处理办法见插件首页。' : 'The local engine could not start. Classic matching is in use. See the home page for what to do.'
     if (ready) {
-      return zh ? '已开启本地语义增强（约 50 MB 内存，空闲 5 分钟自动释放）。' : 'Local semantic enhancement enabled (~50 MB RAM, freed after 5 min idle).'
+      return zh ? '已开启本地语义增强（运行约 50 MB，空闲退出，笔记向量保存在本机）。' : 'Local semantic enhancement enabled (~50 MB while active, note vectors saved locally).'
     }
     if (requested) return zh ? '已选择本地语义增强，引擎正在启动，就绪前使用原版匹配。' : 'Local semantic enhancement chosen. The engine is starting, with classic matching until it is ready.'
     if (!Object.keys(state.projects).length) return zh ? '已选择本地语义增强。勾选项目后，引擎才会启动。' : 'Local semantic enhancement chosen. The engine starts once a project is selected.'
@@ -529,9 +550,11 @@
     if (next === 'on') {
       retryAfter = 0
       await warmIfEnabled()
+      backfill()
       return { notice: outcomeText(state, zh) }
     }
-    await stop()
+    await disableLocal()
+    if (cache.incomplete) return cleanupResult(zh)
     return {
       notice: zh
         ? '已切换为原版极简模式（0 额外内存，已停止本地模型进程）。'
@@ -547,77 +570,283 @@
     return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2
   }
 
-  /** @param {string} qText @param {string[]} docTexts @param {number} started */
-  function scoreBatch(qText, docTexts, started) {
-    let uncached = 0
-    for (const d of docTexts) if (!warmedDocs.has(d)) uncached++
-    const budgetLeft = Math.max(40, HOOK_CEILING_MS - (Date.now() - started))
-    const hookWait = Math.min(budgetLeft, uncached > 0 ? COLD_HOOK_WAIT_MS : WARM_WAIT_MS)
+  /** @param {Note} n */
+  function documentText(n) {
+    return safeUtf8(cut(hide([n.title, n.summary, n.words].filter(Boolean).join(' ')).trim(), MAX_DOC_CHARS))
+  }
+
+  /** @param {Note} n @param {Note} source @param {string} text */
+  function vectorInput(n, source, text) {
+    const f = 1 | (n.summary ? 2 : 0) | (n.words ? 4 : 0)
+    const h = vectorHash(text)
+    const reusable = !(n.transientWords && n.words) && n.title === source.title &&
+      (!n.summary || n.summary === source.summary) && (!n.words || n.words === source.words)
+    const data = reusable ? cache.get(n.id, n.project, h, f) : null
+    return { source, said: saying(source), text, f, h, reusable, data }
+  }
+
+  /** A hook timeout only detaches the caller. Its response still belongs to
+   * this slot until it arrives, the worker exits, or the watchdog fires.
+   * @param {object} payload @param {number} started @param {boolean} cold
+   * @param {boolean} background @param {(message: any) => number[] | null} accept
+   * @returns {Promise<number[] | null>} */
+  function requestScores(payload, started, cold, background, accept) {
     const id = ++serial
-    keepAlive()
-    return new Promise((resolve) => {
-      let hookTimer = 0
-      let stuckTimer = 0
+    const left = HOOK_CEILING_MS - (Date.now() - started)
+    if (!ready || pending || (!background && Date.now() - started > LATEST_SEND_MS)) return Promise.resolve(null)
+    if (!background) {
+      foregroundUntil = Date.now() + IDLE_MS
+      keepAlive(foregroundUntil)
+    }
+    return new Promise(resolve => {
+      let hookTimer = 0, stuckTimer = 0
       const entry = {
-        id,
-        docTexts,
-        settled: false,
-        // Cold-cache hook deadline: give up on THIS message safely within Kettu's 500ms budget
-        // WITHOUT killing the worker, so note vectors finish warming for all subsequent turns.
-        detach() {
-          if (entry.settled) return
-          entry.settled = true
-          clearTimeout(hookTimer)
-          resolve(null)
-        },
+        id, background,
+        /** @param {any} message */
+        receive(message) { entry.finish(accept(message)) },
         /** @param {number[] | null} scores */
         finish(scores) {
           clearTimeout(hookTimer)
           clearTimeout(stuckTimer)
-          if (pending === entry) pending = null
-          const valid = !!(scores && scores.length === docTexts.length)
-          if (valid) {
-            for (const d of docTexts) {
-              warmedDocs.delete(d)
-              // It may have been dropped since.
-              if (held.has(d)) warmedDocs.add(d)
-            }
-            while (warmedDocs.size > MAX_WARMED_TRACK) {
-              const oldest = warmedDocs.keys().next().value
-              if (oldest === undefined) break
-              warmedDocs.delete(oldest)
-            }
+          if (pending !== entry) return
+          pending = null
+          if (!background && ready && model) {
+            foregroundUntil = Date.now() + IDLE_MS
+            keepAlive(foregroundUntil)
           }
-          if (!entry.settled) {
-            entry.settled = true
-            resolve(valid ? scores : null)
-          }
+          resolve(scores)
+          news()
         },
       }
-      hookTimer = setTimeout(() => {
-        if (pending !== entry) return
-        if (uncached > 0) {
-          entry.detach()
-        } else {
-          // A warm query timing out may still be slow due to CPU contention: detach first,
-          // kill only if genuinely stuck past STUCK_MS.
-          entry.detach()
-        }
-      }, hookWait)
-      stuckTimer = setTimeout(() => {
+      if (!background) {
+        hookTimer = setTimeout(() => resolve(null), Math.min(left, cold ? COLD_HOOK_WAIT_MS : WARM_WAIT_MS))
+      }
+      const fail = () => {
         if (pending !== entry) return
         entry.finish(null)
         retryAfter = Date.now() + MINUTE
         void stop()
-      }, STUCK_MS)
+      }
+      stuckTimer = setTimeout(fail, STUCK_MS)
       pending = entry
-      kettu.call('native.send', { id, q: qText, docs: docTexts }).catch(() => {
-        if (pending !== entry) return
-        entry.finish(null)
-        retryAfter = Date.now() + MINUTE
-        void stop()
-      })
+      kettu.call('native.send', { id, ...payload }).catch(fail)
     })
+  }
+
+  /** @param {number} until */
+  function waitForSlot(until) {
+    return new Promise(resolve => {
+      const done = () => {
+        waiting.delete(check)
+        clearTimeout(timer)
+        resolve(undefined)
+      }
+      const check = () => { if (!pending) done() }
+      const timer = setTimeout(done, Math.max(0, until - Date.now()))
+      waiting.add(check)
+      check()
+    })
+  }
+
+  /** @param {State} state @param {ReturnType<typeof vectorInput>[]} rows
+   * @param {string} query Empty only for background work. @param {number} started */
+  function embed(state, rows, query, started) {
+    const generation = cache.epoch, at = life, revision = preferenceRevision
+    const missing = rows.filter(row => !row.data)
+    const texts = missing.map(row => row.text)
+    if (query) texts.unshift(query)
+    if (!texts.length) return Promise.resolve([])
+    // All ordinary strings fit (101 * 1800 bytes). Bound the exceptional
+    // expansion of controls, quotes and backslashes in the worker's JSON line.
+    let bytes = 128
+    for (const t of texts) bytes += 3 + 3 * t.length + 5 * (t.match(/[\x00-\x1f"\\]/g)?.length ?? 0)
+    if (bytes > 262144) return Promise.resolve(null)
+    return requestScores({ embed: texts }, started, !!missing.length, !query, message => {
+      if (generation !== cache.epoch || revision !== preferenceRevision || at !== life || !model ||
+          !Array.isArray(message.vecs) || message.vecs.length !== texts.length ||
+          rows.some(({ source, said }) => !current(state, source) || saying(source) !== said)) return null
+      const values = message.vecs.map(decodeQ16)
+      if (values.includes(null)) return null
+      // Validate the entire response before admitting any row. The query is
+      // never a cache candidate, even if it equals one of the documents.
+      for (const [i, row] of missing.entries()) {
+        const data = values[i + (query ? 1 : 0)]
+        row.data = data
+        if (row.reusable) cache.put(row.source.id, { project: row.source.project, h: row.h, f: row.f, data })
+      }
+      return query ? rows.map(row => dotQ16(values[0], /** @type {Int16Array} */ (row.data))) : []
+    })
+  }
+
+  /** Legacy workers keep their own bounded cache.
+   * @param {string} qText @param {string[]} docTexts @param {number} started */
+  function scoreBatch(qText, docTexts, started) {
+    const cold = docTexts.some(d => !warmedDocs.has(d))
+    return requestScores({ q: qText, docs: docTexts }, started, cold, false, message => {
+      trimmable = Number.isInteger(message.cached)
+      if (!Array.isArray(message.scores) || message.scores.length !== docTexts.length ||
+          !message.scores.every(Number.isFinite)) return null
+      for (const d of docTexts) {
+        warmedDocs.delete(d)
+        if (held.has(d)) warmedDocs.add(d)
+      }
+      while (warmedDocs.size > MAX_WARMED_TRACK) {
+        const oldest = warmedDocs.keys().next().value
+        if (oldest === undefined) break
+        warmedDocs.delete(oldest)
+      }
+      return message.scores
+    })
+  }
+
+  const BG_CHUNK = 2
+  const BG_IDLE_MS = 30_000
+  const BURST_MS = 2 * MINUTE
+  let foreground = 0, foregroundUntil = 0
+  let lastRound = -Infinity
+  let filling = false, fillAll = false, checkedChoice = false
+  const fillIds = new Set()
+  /** @type {null | (() => void)} */
+  let resume = null
+
+  // Coalesce requests across a wake, manual writes and enabling the model.
+  // Only ids wait in this queue. Rebuild authorized inputs from live notes.
+  /** @param {string[]} [ids] */
+  function backfill(ids) {
+    if (ids) for (const id of ids) fillIds.add(id)
+    else fillAll = true
+    if (filling) return
+    filling = true
+    void (async () => {
+      try {
+        while (fillAll || fillIds.size) {
+          const selected = fillAll ? null : new Set(fillIds)
+          fillAll = false
+          fillIds.clear()
+          await fillRound(selected)
+        }
+      } catch {
+        console.warn('Local vector backfill deferred')
+      } finally {
+        filling = false
+      }
+    })()
+  }
+
+  /** @param {Set<string> | null} selected */
+  async function fillRound(selected) {
+    if (cache.incomplete) await cache.flush(true)
+    if (legacy || trouble || Date.now() < retryAfter || cache.incomplete) return
+    const state = await load()
+    const revision = preferenceRevision, generation = cache.epoch
+    const valid = () => revision === preferenceRevision && generation === cache.epoch
+    // The plugin may have exited between saving the user's choice and
+    // deleting the separate vector key. Reconcile once, even when disabled.
+    if (!checkedChoice) {
+      const enabled = await isLocalEnabled(state)
+      if (!valid()) return
+      checkedChoice = true
+      if (!enabled) {
+        await cache.invalidate(() => true)
+        return
+      }
+    }
+    if (!await allowed() || !valid()) return
+    const [summaries, show, keywords, days, count] = await Promise.all([
+      on('summarize', true), on('attachSummary', true), on('matchKeywords', true),
+      number('keepDays', 14), number('keepCount', 30),
+    ])
+    if (!valid()) return
+    await cache.prime(state, 1 | (summaries && show ? 2 : 0) | (summaries && keywords ? 4 : 0))
+    let began = false, burst = false, worker = 0
+    try {
+      for (const project of Object.keys(state.projects)) {
+        if (!valid()) return
+        if (selected && ![...selected].some(id => state.notes[id]?.project === project)) continue
+        const notes = await available(state, project, '', summaries, false, days, count, Date.now())
+        // A recent turn is still waiting for its summary. Encoding its bare
+        // title now would wake the worker a second time for the same turn.
+        const candidates = notes.filter(n => !n.active && !(summaries && n.dirty) && (!selected || selected.has(n.id)))
+        while (candidates.length && valid()) {
+          // No request may overtake a user, even one still checking the session list.
+          if (foreground) await new Promise(resolve => { resume = () => resolve(undefined) })
+          if (pending) await waitForSlot(Date.now() + STUCK_MS)
+          if (!valid() || pending || legacy) return
+          if (foreground) continue
+          const rows = []
+          while (candidates.length && rows.length < BG_CHUNK) {
+            const n = candidates.shift()
+            if (!n || !current(state, n.source)) continue
+            if (!show) n.summary = ''
+            if (!keywords || n.transientWords) n.words = ''
+            const text = documentText(n)
+            if (!text) continue
+            const row = vectorInput(n, n.source, text)
+            if (!row.data && row.reusable) rows.push(row)
+          }
+          if (!rows.length) continue
+          if (!ready && !(await awake(Date.now() + STUCK_MS, async () => valid() && await allowed() && valid()))) return
+          if (!ready || !model || !valid()) return
+          // Startup or a foreground request could have filled this chunk.
+          if (foreground || pending) {
+            backfill()
+            return
+          }
+          const missing = rows.filter(r => !cache.get(r.source.id, project, r.h, r.f))
+          if (!missing.length) continue
+          if (!began) {
+            began = true
+            worker = life
+            burst = Date.now() - lastRound <= BURST_MS
+          }
+          if (worker !== life || !await embed(state, missing, '', Date.now())) return
+        }
+      }
+    } finally {
+      if (began && worker === life && ready) {
+        lastRound = Date.now()
+        keepAlive(lastRound + (burst ? BURST_MS : BG_IDLE_MS))
+        await cache.flush()
+      }
+    }
+  }
+
+  async function disableLocal() {
+    lastRound = -Infinity
+    fillIds.clear()
+    fillAll = false
+    await Promise.all([cache.invalidate(() => true), stop()])
+  }
+
+  localVectors = {
+    clean(state, kind, moved) {
+      return cache.invalidate((id, row) => {
+        const note = state.notes[id]
+        return kind === 'all' || id === moved || !note || !current(state, note) ||
+          note.project !== row.project || (kind === 'details' && !!(row.f & 6))
+      })
+    },
+    changed(id) { void cache.invalidate(key => key === id, false) },
+    incomplete: () => cache.incomplete,
+    foreground() {
+      foreground++
+      return () => {
+        if (--foreground === 0 && resume) {
+          const go = resume
+          resume = null
+          go()
+        }
+      }
+    },
+    prepare(state, project, id, mask, revision) {
+      if (!Object.values(state.notes).some(n => n.project === project && n.id !== id && !n.dull)) return
+      void isLocalEnabled(state).then(enabled => {
+        if (!enabled || revision !== preferenceRevision || !currentReceiver(state, id, project)) return
+        if (!legacy) void cache.prime(state, mask)
+        if (!requested) void start()
+      })
+    },
+    backfill,
   }
 
   // Someone relays that a subject came up, without saying what about it: "客服在问店里发的券".
@@ -643,10 +872,15 @@
     return !topic || CONTENT.test(topic)
   }
 
-  // Single-model cached-vector refinement: returns { chosen, weak } or null to keep JS fallback.
+  /** @param {FallbackReason} reason @returns {Refinement} */
+  const fallback = reason => ({ kind: 'fallback', reason })
+  /** @type {Refinement} */
+  const classic = { kind: 'classic' }
+
+  // Only an eligible question whose model was unavailable needs the stricter fallback.
   // `literal` has the ids the classic pass found by a technical name or by two separate points.
   refineLocal = async (query, rawInput, notes, chosen, weak, literal, max, started, live, state) => {
-    if (pending || Date.now() - started > LATEST_SEND_MS || !notes.length) return null
+    if (!notes.length || trouble === 'unsupported') return classic
 
     // Always redact BEFORE truncation and focus() so secrets spanning boundaries never leak.
     const fullRedacted = hide(proseOf(rawInput || query)).trim()
@@ -656,14 +890,29 @@
     // compares `qText` with them sees that something was left out, and gives no summary on part of a question.
     const focused = comparedPart(spoken)
     const qText = safeUtf8(cut(focused, QUERY_CHARS), MAX_UTF8_BYTES)
-    if (!qText || !tellsEnough(qText) || /[a-z0-9_]{60}/i.test(qText)) return null
+    if (!qText || !tellsEnough(qText) || /[a-z0-9_]{60}/i.test(qText)) return classic
 
-    const permitted = async () => (await isLocalEnabled(state).catch(() => false)) && live()
-    // Only one of several questions that waited together is asked. The others keep the classic result.
-    if (!(await awake(started + LATEST_SEND_MS, permitted)) || !ready || pending) return null
+    let enabled = false
+    const permitted = async () => {
+      enabled = await isLocalEnabled(state)
+      return enabled && live()
+    }
+    // Only one of several questions that waited together is asked.
+    const until = started + LATEST_SEND_MS
+    if (!(await awake(until, permitted))) {
+      if (!enabled || status() === 'unsupported') return classic
+      if (trouble || Date.now() < retryAfter) return fallback('failed')
+      return fallback(requested ? 'starting' : 'timeout')
+    }
+    if (pending?.background) await waitForSlot(until)
+    if (!ready || !live()) return fallback('failed')
+    if (Date.now() > until) return fallback('timeout')
+    if (pending) return fallback('busy')
 
     const pool = []
+    /** @type {string[]} */
     const docTexts = []
+    /** @type {Note[]} */
     const sources = []
     for (const n of notes) {
       if (pool.length >= MAX_DOCS) break
@@ -671,23 +920,31 @@
       // the stop that wiped it may already be over.
       const { source } = /** @type {Note & { source: Note }} */ (n)
       if (!current(state, source)) continue
-      const text = safeUtf8(cut(hide([n.title, n.summary, n.words].filter(Boolean).join(' ')).trim(), MAX_DOC_CHARS), MAX_UTF8_BYTES)
+      const text = documentText(n)
       if (!text) continue
       pool.push(n)
       docTexts.push(text)
       sources.push(source)
     }
-    if (!pool.length) return null
-    for (const [i, text] of docTexts.entries()) {
-      held.set(text, { note: sources[i], said: saying(sources[i]) })
+    if (!pool.length) return classic
+    if (Date.now() > until) return fallback('timeout')
+    let scores
+    if (model) {
+      scores = await embed(state, pool.map((n, i) => vectorInput(n, sources[i], docTexts[i])), qText, started)
+    } else {
+      for (const [i, text] of docTexts.entries()) {
+        held.set(text, { note: sources[i], said: saying(sources[i]) })
+      }
+      scores = await scoreBatch(qText, docTexts, started)
     }
-
-    const scores = await scoreBatch(qText, docTexts, started)
-    if (!scores || !live()) return null
+    if (!live() || !ready) return fallback('failed')
+    if (Date.now() - started > HOOK_CEILING_MS) return fallback('timeout')
+    // Detaching on timeout leaves the slot occupied until the late reply.
+    if (!scores) return fallback(pending ? 'timeout' : 'invalid-response')
 
     const rawHan = (rawClean.match(/[\u3400-\u9fff]/g) ?? []).length
     const isLong = rawClean.length >= 42 && rawHan >= 22
-    return decide(pool, scores, chosen, weak, literal, max, isLong, qText, started)
+    return { kind: 'scored', ...decide(pool, scores, chosen, weak, literal, max, isLong, qText, started) }
   }
 
   // Which weak match may also give its summary. A model puts another task on the same subject as high as

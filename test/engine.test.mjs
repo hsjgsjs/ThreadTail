@@ -6,6 +6,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { loadPluginFromSource } from '../vendor/plugin-api/testing.mjs'
 import { localPlugin, runTargetFor } from '../dev/package-engine.mjs'
+import { NATIVE_VERSION } from '../dev/release.mjs'
 import { NOW, corpus } from '../dev/recall-data.mjs'
 
 const source = localPlugin({ platform: 'linux', arch: 'arm64' })
@@ -370,14 +371,15 @@ test('multi-platform manifest builder emits valid 4-platform targets and --relea
   assert.equal(runTargetFor('darwin'), 'ThreadTailRank.app')
   assert.equal(runTargetFor('win32'), 'threadtail-rank.exe')
   const hash = 'a'.repeat(64)
+  const base = `https://github.com/hsjgsjs/ThreadTail/releases/download/v${NATIVE_VERSION}`
   const programs = [
-    { platform: 'linux', arch: 'x64', url: 'https://github.com/hsjgsjs/ThreadTail/releases/download/v2.0.0/threadtail-rank-linux-x64.tar.gz', sha256: hash, size: 1024, run: 'threadtail-rank' },
-    { platform: 'linux', arch: 'arm64', url: 'https://github.com/hsjgsjs/ThreadTail/releases/download/v2.0.0/threadtail-rank-linux-arm64.tar.gz', sha256: hash, size: 1024, run: 'threadtail-rank' },
-    { platform: 'darwin', arch: 'arm64', url: 'https://github.com/hsjgsjs/ThreadTail/releases/download/v2.0.0/threadtail-rank-darwin-arm64.tar.gz', sha256: hash, size: 1024, run: 'ThreadTailRank.app' },
-    { platform: 'win32', arch: 'x64', url: 'https://github.com/hsjgsjs/ThreadTail/releases/download/v2.0.0/threadtail-rank-win32-x64.zip', sha256: hash, size: 1024, run: 'threadtail-rank.exe' },
+    { platform: 'linux', arch: 'x64', url: `${base}/threadtail-rank-linux-x64.tar.gz`, sha256: hash, size: 1024, run: 'threadtail-rank' },
+    { platform: 'linux', arch: 'arm64', url: `${base}/threadtail-rank-linux-arm64.tar.gz`, sha256: hash, size: 1024, run: 'threadtail-rank' },
+    { platform: 'darwin', arch: 'arm64', url: `${base}/threadtail-rank-darwin-arm64.tar.gz`, sha256: hash, size: 1024, run: 'ThreadTailRank.app' },
+    { platform: 'win32', arch: 'x64', url: `${base}/threadtail-rank-win32-x64.zip`, sha256: hash, size: 1024, run: 'threadtail-rank.exe' },
   ]
-  const built = localPlugin({ programs, version: '2.0.0' })
-  assert.equal(built.manifest.version, '2.0.0')
+  const built = localPlugin({ programs, version: NATIVE_VERSION })
+  assert.equal(built.manifest.version, NATIVE_VERSION)
   assert.equal(built.manifest.extensions['sh.kettu'].native.programs.length, 4)
   assert.equal(built.manifest.extensions['sh.kettu'].native.headless, true)
 
@@ -389,7 +391,8 @@ test('multi-platform manifest builder emits valid 4-platform targets and --relea
     writeFileSync(pFile, JSON.stringify(programs, null, 2))
     execFileSync(process.execPath, ['dev/package-engine.mjs', '--release', pFile, outDir], { stdio: 'pipe' })
     const manifest = JSON.parse(readFileSync(path.join(outDir, 'plugin.json'), 'utf8'))
-    assert.equal(manifest.extensions['sh.kettu'].native.programs.length, 4)
+    assert.equal(manifest.version, NATIVE_VERSION)
+    assert.deepEqual(manifest.extensions['sh.kettu'].native.programs, programs)
     assert.equal(manifest.extensions['sh.kettu'].native.programs[2].run, 'ThreadTailRank.app')
   } finally {
     rmSync(tmp, { recursive: true, force: true })

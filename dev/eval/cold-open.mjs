@@ -65,8 +65,8 @@ function newHost(host) {
 
   /** `steady`: a project that has been at its limit for long. Then nothing is left over that goes together with
    * the first note that has to make room.
-   * @param {{ localMode?: 'on' | 'off', cost: ReturnType<typeof work>, hangs?: boolean, steady?: boolean }} options */
-  return async function start({ localMode = 'on', cost, hangs = false, steady = false }) {
+   * @param {{ localMode?: 'on' | 'off', cost: ReturnType<typeof work>, hangs?: boolean, steady?: boolean, noCues?: boolean }} options */
+  return async function start({ localMode = 'on', cost, hangs = false, steady = false, noCues = false }) {
     const clock = new Clock()
     const stored = [...notes, ...outside.filter(n => !steady || n.project === 'cafe')]
     const state = {
@@ -74,6 +74,7 @@ function newHost(host) {
       seen: [], links: [], muted: [], excluded: ['xexcluded'], forgotten: ['xforgotten'], filled: ['shop', 'cafe'],
     }
     const sessions = stored.map(n => ({ id: n.id, title: n.title, origin: 'user', projectKey: n.project, lastTurn: null, state: 'ready' }))
+    const storage = new Map([['state', state]])
     const problems = [], requests = [], workers = []
     let busy = 0, serial = 0, scored = 0, encoded = 0, vm, saved = /** @type {any} */ (state)
 
@@ -119,7 +120,7 @@ function newHost(host) {
             requests.push(request)
             // Only listens. Whatever was sent to look into it would change the very cache that is checked.
             const { fresh, gone, answer } = worker.ledger.ask(String(line).trim())
-            const asks = typeof request.q === 'string'
+            const asks = typeof request.q === 'string' || Array.isArray(request.embed)
             if (asks) encoded += fresh.length
             worker.free = Math.max(clock.now, worker.free) + (asks ? cost.queryMs : gone.length ? cost.forgetMs : 0) +
               fresh.reduce((sum, doc) => sum + cost.docMs(doc), 0)
@@ -187,10 +188,14 @@ function newHost(host) {
           busy++
           try {
             switch (name) {
-              case 'storage.get': return state
-              case 'storage.set': saved = args[1]; return null
+              case 'storage.get': return storage.get(args[0]) ?? null
+              case 'storage.set':
+                if (args[0] === 'state') saved = args[1]
+                storage.set(args[0], args[1])
+                return null
+              case 'storage.delete': storage.delete(args[0]); return null
               case 'views.refresh': return null
-              case 'settings.get': return settings[args[0]]
+              case 'settings.get': return noCues && args[0] === 'matchKeywords' ? false : settings[args[0]]
               case 'sessions.list': return { sessions: sessions.filter(s => !args[0]?.projectKey || s.projectKey === args[0].projectKey) }
               default:
                 assert.ok(domain.calls[name], 'Unexpected host call ' + name)
@@ -211,7 +216,7 @@ function newHost(host) {
       throw error
     }
 
-    const questions = () => requests.filter(r => typeof r.q === 'string')
+    const questions = () => requests.filter(r => typeof r.q === 'string' || Array.isArray(r.embed))
     /** A new chat and its first message, one straight after the other, as Kettu sends them. */
     function begin(text) {
       const session = { id: 'chat' + ++serial, title: null, origin: 'user', projectKey: 'shop', lastTurn: null, state: 'ready' }
@@ -324,7 +329,7 @@ export async function coldOpen(host) {
       // Without the engine's answer the classic one goes out unchanged. A mix of both is a fault.
       if (!c.adopted && !c.late && c.hint !== c.probe.classic) wrong(`第 ${i + 1} 场既不是增强结果，也不是经典结果：${c.ids}`)
     }
-    if (plugin.requests.some(({ docs = [], q = '' }) => docs.length > notes.length || JSON.stringify([q, docs]).includes(OUTSIDE))) {
+    if (plugin.requests.some(({ docs = [], q = '', embed = [] }) => docs.length > notes.length || embed.length > notes.length + 1 || JSON.stringify([q, docs, embed]).includes(OUTSIDE))) {
       wrong('引擎收到了范围外的笔记')
     }
     if (chats.some(c => c.hint.includes(OUTSIDE))) wrong('线索里有范围外的笔记')
@@ -347,7 +352,11 @@ export async function coldOpen(host) {
       const known = plugin.questions().length
       const chat = await plugin.open(probe.text)
       chats.push(Object.assign(chat, { probe, adopted: chat.scored && chat.ids[0] === probe.target }))
-      const sent = JSON.stringify(plugin.questions().slice(known))
+      const outgoing = plugin.questions().slice(known)
+      if (i && steady && outgoing.some(r => r.embed?.slice(1).some(t => !t.startsWith('随手一聊 chat')))) {
+        failures.push(name + '：重复编码了仍有效的正式笔记')
+      }
+      const sent = JSON.stringify(outgoing)
       for (const id of gone) if (sent.includes(title(id)) || chat.ids.includes(id)) failures.push(`${name}：已淘汰的 ${id} 又被使用`)
       if (full) {
         await plugin.pass(20_000)
@@ -369,11 +378,13 @@ export async function coldOpen(host) {
   // every time. An engine that can drop a single text has to be kept then: one process for all chats, nothing
   // but the note of the last chat to encode, and every later chat answered in time, whatever the notes or the
   // computer. One that cannot has to end instead. Then every chat finds it cold, and only `adopt` is due.
-  for (const { name, cost, gap = HUMAN, send, adopt, hangs, full, steady, count = 3 } of [
+  for (const { name, cost, gap = HUMAN, send, adopt, hangs, full, steady, noCues, count = 3 } of [
+    { name: '宿主校验 180 ms，首轮可降级', cost: work(1, 212, 180), send: [1, 2, 3], adopt: [2, 3] },
     { name: '常见笔记，三场紧接', cost: work(1, 185), gap: 0, send: [1, 2, 3], adopt: [1, 2, 3] },
     { name: '常见笔记，间隔两秒', cost: work(1, 185), send: [1, 2, 3], adopt: [1, 2, 3] },
     { name: '字段写满，间隔两秒', cost: work(1, 350), send: [1, 2, 3], adopt: [2, 3] },
     { name: '四倍慢的电脑，间隔两秒', cost: work(4, 185, 80), send: [1, 2, 3], adopt: [2, 3] },
+    { name: '满额，仅正式字段', cost: work(1, 185), noCues: true, full: true, steady: true, count: 8, send: [1, 2, 3, 4, 5, 6, 7, 8], adopt: [1, 2, 3, 4, 5, 6, 7, 8] },
     { name: '满额，连续八场各淘汰一条', cost: work(1, 185), full: true, steady: true, count: 8, send: [1, 2, 3, 4, 5, 6, 7, 8], adopt: [1, 2, 3, 4, 5, 6, 7, 8] },
     { name: '满额且字段写满，每场淘汰一条', cost: work(1, 350), full: true, steady: true, send: [1, 2, 3], adopt: [] },
     { name: '满额且四倍慢，每场淘汰一条', cost: work(4, 185, 80), full: true, steady: true, send: [1, 2, 3], adopt: [] },
@@ -382,7 +393,7 @@ export async function coldOpen(host) {
     { name: '引擎一秒半才就绪', cost: work(1, 185, 1500), send: [2, 3], adopt: [2, 3] },
     { name: '引擎不再回答', cost: work(1, 185), send: [1], adopt: [], hangs: true },
   ]) {
-    const plugin = await start({ cost, hangs, steady })
+    const plugin = await start({ cost, hangs, steady, noCues })
     try {
       assert.equal(plugin.workers.length, 0, 'The worker must not run before the first chat')
       const chats = await series(name, plugin, count, gap, full, steady)
@@ -391,11 +402,15 @@ export async function coldOpen(host) {
         `${i + 1} ${c.adopted ? '采纳' : '经典'}${c.sent ? '' : '（未送引擎）'} ${Math.round(c.ms)} ms`).join('，') + `，启动 ${plugin.workers.length} 次`)
       for (const i of send) if (!chats[i - 1].sent) wrong(`第 ${i} 场没有送引擎打分`)
       for (const i of adopt) if (!chats[i - 1].adopted) wrong(`第 ${i} 场没有采纳增强结果`)
-      if (full && steady && plugin.workers.some(w => w.ledger.able)) {
+      if (full && steady && (plugin.requests.some(r => r.embed) || plugin.workers.some(w => w.ledger.able))) {
         if (plugin.workers.length !== 1) wrong(`引擎能按条清除，却启动了 ${plugin.workers.length} 次`)
         for (const [i, c] of chats.entries()) if (i) {
           if (!c.adopted) wrong(`第 ${i + 1} 场没有采纳增强结果，引擎本应是热的`)
-          if (c.encoded > 1) wrong(`第 ${i + 1} 场重新编码了 ${c.encoded} 条，应只有上一场的新笔记`)
+          // A title plus ephemeral cues is deliberately encoded afresh.
+          // Count only this fixture's new chats with actual trailing cue text.
+          const ephemeral = noCues ? 0 : (plugin.questions()[i]?.embed?.slice(1)
+            .filter(t => /^随手一聊 chat\d+ .+/.test(t)).length ?? 0)
+          if (c.encoded > 1 + ephemeral) wrong(`第 ${i + 1} 场重新编码了 ${c.encoded} 条，应只有上一场的新笔记`)
         }
       }
       if (hangs) {

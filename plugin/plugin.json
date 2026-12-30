@@ -2,7 +2,7 @@
   "$schema": "https://agent-plugins.org/schemas/1.1.0/plugin.schema.json",
   "name": "threadtail",
   "displayName": "ThreadTail",
-  "version": "1.9.6",
+  "version": "1.9.7",
   "description": "Lets your agent reference relevant recent chats in the same project. Chinese-only semantics. Excerpts go to your light model by default and matched hints to the current model.",
   "author": {
     "name": "hsjgsjs",

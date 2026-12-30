@@ -1,5 +1,6 @@
 // Cross-platform CPU semantic worker (Linux, macOS, Windows) for ThreadTail.
 // All resources are read relative to the installed executable.
+// {"id":3,"embed":["..."]} returns q16 vectors in order, bypassing the legacy cache.
 // Keeps a bounded in-memory LRU cache of recent note vectors for the process lifetime only.
 // {"id":1,"q":"...","docs":["..."]} is answered with {"id":1,"scores":[...],"cached":n}, and
 // {"id":2,"forget":["..."]} drops these texts and is answered with {"id":2,"forgot":n,"cached":n}.
@@ -50,6 +51,7 @@
 #include "json.hpp"
 #include "onnxruntime_cxx_api.h"
 #include "boundaries.h"
+#include "model-revision.h"
 
 namespace fs = std::filesystem;
 using Json = nlohmann::json;
@@ -66,6 +68,37 @@ static void wipe(void* p, size_t n) {
     static void* (*const volatile fill)(void*, int, size_t) = std::memset;
     fill(p, 0, n);
 }
+
+// One normalized CLS at a time. Quantization in the model can depend on
+// neighbouring samples if we batch tensors, so batch only the IPC.
+struct Encoded {
+    Vector v;
+    std::array<unsigned char, 1024> bytes;
+    ~Encoded() { wipe(this, sizeof(*this)); }
+
+    std::string base64() {
+        static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        for (size_t i = 0; i < v.size(); ++i) {
+            const auto q = static_cast<uint16_t>(std::lrint(std::clamp(v[i], -1.f, 1.f) * 32767.f));
+            bytes[2 * i] = static_cast<unsigned char>(q);
+            bytes[2 * i + 1] = static_cast<unsigned char>(q >> 8);
+        }
+        std::string out;
+        out.reserve(1368);
+        unsigned bits = 0, count = 0;
+        for (unsigned b : bytes) {
+            bits = (bits << 8) | b;
+            count += 8;
+            while (count >= 6) {
+                count -= 6;
+                out += alphabet[(bits >> count) & 63];
+            }
+        }
+        if (count) out += alphabet[(bits << (6 - count)) & 63];
+        while (out.size() % 4) out += '=';
+        return out;
+    }
+};
 
 // Memory is cleared as it is freed. A dropped text is then gone together with every copy that parsing,
 // tokenizing and caching made of it, and does not linger until something else happens to reuse the place.
@@ -471,7 +504,8 @@ int main(int argc, char** argv) try {
     VectorCache cache;
     Vector query;
     model.embed(tokenizer.encode("\xE9\xA2\x84\xE7\x83\xAD"), query);
-    std::cout << R"({"ready":true})" << '\n' << std::flush;
+    std::cout << Json{{"ready", true}, {"embed", true}, {"dim", 512}, {"fmt", "q16"},
+                      {"modelRevision", MODEL_REVISION}} << '\n' << std::flush;
 
     Lines input;
     while (input.next(line)) {
@@ -480,6 +514,24 @@ int main(int argc, char** argv) try {
         auto request = Json::parse(line, nullptr, false);
         std::string().swap(line);
         const bool known = request.is_object() && request.contains("id") && request["id"].is_number_unsigned();
+        if (request.contains("embed")) {
+            const auto& texts = request["embed"];
+            if (!known || request.size() != 2 || !texts.is_array() || texts.empty() ||
+                texts.size() > MAX_DOCS + 1 || !std::all_of(texts.begin(), texts.end(), valid_text)) {
+                std::cout << "null\n" << std::flush;
+                continue;
+            }
+            Json vecs = Json::array();
+            for (const auto& text : texts) {
+                Encoded result;
+                model.embed(tokenizer.encode(text.get_ref<const std::string&>()), result.v);
+                vecs.push_back(result.base64());
+            }
+            const Json reply{{"id", request["id"]}, {"vecs", std::move(vecs)}};
+            request = nullptr;
+            std::cout << reply << '\n' << std::flush;
+            continue;
+        }
         if (known && request.contains("forget") && request["forget"].is_array() &&
             request["forget"].size() <= MAX_CACHE_ENTRIES &&
             std::all_of(request["forget"].begin(), request["forget"].end(), valid_text)) {

@@ -1,9 +1,9 @@
 // Integration check against a local native build and Kettu checkout. No installation or live data.
-// Usage: node dev/check-engine.mjs ../kettu dist/threadtail-v2-local [--cold]
+// Usage: node dev/check-engine.mjs ../kettu dist/threadtail-v2-local [--cold|--cache]
 // --cold runs only the check of new chats with a cold engine, dev/eval/cold-open.mjs.
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -14,8 +14,9 @@ import { coldOpen } from './eval/cold-open.mjs'
 
 const kettuRoot = path.resolve(process.argv[2])
 const folder = path.resolve(process.argv[3])
+const cacheOnly = process.argv[4] === '--cache'
 const coldOnly = process.argv[4] === '--cold'
-assert.ok(process.argv.length === 4 || (coldOnly && process.argv.length === 5), 'Usage: node dev/check-engine.mjs <Kettu checkout> <native plugin folder> [--cold]')
+assert.ok(process.argv.length === 4 || ((coldOnly || cacheOnly) && process.argv.length === 5), 'Usage: node dev/check-engine.mjs <Kettu checkout> <native plugin folder> [--cold|--cache]')
 const repoRoot = path.resolve(import.meta.dirname, '..')
 const deps = createRequire(path.join(kettuRoot, 'package.json'))
 const vite = createRequire(deps.resolve('vite'))
@@ -119,6 +120,11 @@ let bar = null
 let native
 let vm, child, domain, ready = false, calls = 0, sends = 0, answers = 0, counter = 0
 const pids = []
+const stored = new Map()
+const cacheFile = path.join(tmp, 'vectors.json')
+let verify = async () => {}
+let encoded = 0
+let firstChunk
 const problem = (e) => errors.push(String(e))
 
 async function boot() {
@@ -142,7 +148,7 @@ async function boot() {
     },
     plugins: {
       installed: () => [{ id, revision: '1', start: contents.programs.start, script: true, bar }],
-      ready: async () => ({ file, cwd: tmp, app: false }),
+      ready: async () => { await verify(); return { file, cwd: tmp, app: false } },
       firstStart: () => null,
       ran() {},
     },
@@ -152,7 +158,7 @@ async function boot() {
     async deliver(_, event, payload) {
       if (payload.message?.ready) ready = true
       vm.event(event, payload)
-      if (payload.message?.scores) answers++
+      if (payload.message?.scores || payload.message?.vecs) answers++
     },
     started() {},
     log(_, level, msg) { if (level === 'error') problem(msg) },
@@ -166,8 +172,17 @@ async function boot() {
       log(level, msg) { if (level !== 'info') problem(msg) },
       async callHost(name, args) {
         switch (name) {
-          case 'storage.get': return activeState
-          case 'storage.set': return null
+          case 'storage.get':
+            if (cacheOnly && args[0] === 'vectors') return existsSync(cacheFile) ? JSON.parse(readFileSync(cacheFile, 'utf8')) : null
+            return args[0] === 'state' ? activeState : stored.get(args[0]) ?? null
+          case 'storage.set':
+            if (cacheOnly && args[0] === 'vectors') writeFileSync(cacheFile, JSON.stringify(args[1]))
+            if (args[0] !== 'state') stored.set(args[0], args[1])
+            return null
+          case 'storage.delete':
+            if (cacheOnly && args[0] === 'vectors' && existsSync(cacheFile)) rmSync(cacheFile)
+            stored.delete(args[0])
+            return null
           case 'settings.get': return settings[args[0]]
           case 'sessions.list': return { sessions: activeSessions }
           case 'sessions.get': {
@@ -179,7 +194,14 @@ async function boot() {
           default:
             assert.equal(domain.calls[name]?.permission, 'native')
             calls++
-            if (name === 'native.send') sends++
+            if (name === 'native.send') {
+              sends++
+              if (cacheOnly) {
+                assert.ok(args[0].embed?.length)
+                encoded += args[0].embed.length
+                firstChunk?.resolve(args[0].embed.length)
+              }
+            }
             await domain.calls[name].run({ pluginId: id }, args)
             return null
         }
@@ -215,6 +237,7 @@ async function askOnce(projectKey, text) {
     text,
   })
   const ms = performance.now() - start
+  const answeredInHook = sends > before && answers >= sends
   // A slow first batch outlives its question, and the plugin skips the worker until it is done. People
   // type slower than this loop, so wait for the answer as they would.
   if (sends !== before) await until(() => answers >= sends || !running(), 'scores')
@@ -223,7 +246,7 @@ async function askOnce(projectKey, text) {
   return {
     ids: [...hint.matchAll(/id: (\w+)/g)].map((m) => m[1]),
     ms,
-    usedNative: sends !== before,
+    usedNative: sends !== before, answeredInHook,
   }
 }
 
@@ -357,6 +380,97 @@ async function lifecycle() {
   console.log('LIFECYCLE: deletion, restart, start by the user, switched off, unsupported')
 }
 
+// Wall clock, unlike coldOpen's deterministic simulated time. Exercise
+// Kettu's real directory hashing, QuickJS, JSON storage and child process.
+// Stop the worker explicitly to repeat the idle case without five-minute waits.
+async function benchmarkCache() {
+  const { listProgram, programHash } = await hostModule('agent-host/plugins/program-files.ts')
+  const digest = async () => programHash(await listProgram(unpacked, process.platform === 'win32'))
+  const hash = await digest()
+  verify = async () => { assert.equal(await digest(), hash) }
+  settings.localModel = 'on'
+  const chosen = Object.values(notesMap).filter(n => n.project === 'shop').slice(0, 28)
+  activeState.notes = Object.fromEntries(chosen.map(n => [n.id, n]))
+  const question = rows[0].query
+  const samples = 30
+  await boot()
+  try {
+    const cold = await askOnce('shop', question)
+    assert.equal(encoded, chosen.length + 1)
+    await until(() => existsSync(cacheFile), 'L2 write')
+    const kept = JSON.parse(readFileSync(cacheFile, 'utf8'))
+    assert.equal(Object.keys(kept.items).length, chosen.length)
+    console.log('INITIAL:', { ms: Math.round(cold.ms), encoded, bytes: statSync(cacheFile).size })
+    const reference = await askOnce('shop', question)
+    assert.equal(reference.ids[0], 'shop_' + rows[0].id)
+    const partial = structuredClone(kept)
+    delete partial.items[chosen.at(-1).id]
+    for (const tier of ['warm', 'L1', 'L2', 'partial', 'empty', 'background']) {
+      const times = []
+      let fallbacks = 0
+      const expected = tier === 'partial' ? 2 : ['empty', 'background'].includes(tier) ? chosen.length + 1 : 1
+      for (let i = 0; i < samples; i++) {
+        if (tier === 'L1') {
+          await native.stop(id)
+          await until(() => !running(), 'worker exit')
+        }
+        if (tier !== 'warm' && tier !== 'L1') {
+          await shutdown()
+          if (tier === 'partial') writeFileSync(cacheFile, JSON.stringify(partial))
+          if (tier === 'empty' || tier === 'background') rmSync(cacheFile, { force: true })
+          await boot()
+        }
+        const before = encoded, replied = answers, started = pids.length
+        if (tier === 'background') {
+          firstChunk = Promise.withResolvers()
+          const wake = await vm.hook('background.wake', {}, 'call')
+          assert.deepEqual(wake.errors, [])
+          const timeout = wait(5000, 'background dispatch timeout', { ref: false })
+          assert.equal(await Promise.race([firstChunk.promise, timeout]), 2)
+          firstChunk = undefined
+        }
+        const result = await askOnce('shop', question)
+        assert.equal(pids.length - started, tier === 'warm' ? 0 : 1)
+        assert.equal(encoded - before, expected, tier + ' encoded unexpected inputs')
+        assert.equal(answers - replied, tier === 'background' ? 2 : 1)
+        if (!result.answeredInHook || result.ids.join() !== reference.ids.join()) fallbacks++
+        times.push(result.ms)
+      }
+      console.log(tier, { samples, p50: pct(times, .5), p95: pct(times, .95), max: pct(times, 1), encoded: expected, fallbacks })
+      if (expected === 1) assert.equal(fallbacks, 0)
+    }
+    // Fill three projects with the same synthetic texts under distinct ids.
+    // A single foreground request must never exceed the per-project limit.
+    for (const total of [100, 300]) {
+      await shutdown()
+      activeSessions.length = 0
+      activeState.notes = {}
+      const items = {}
+      for (let i = 0; i < total; i++) {
+        const project = ['shop', 'bench', 'sample'][Math.floor(i / 100)]
+        const n = chosen[i % chosen.length], key = 'stress' + i
+        activeState.notes[key] = { ...n, project, id: key }
+        activeSessions.push({ id: key, title: n.title, projectKey: project, origin: 'user', lastTurn: null })
+        items[key] = { ...kept.items[n.id], project }
+      }
+      writeFileSync(cacheFile, JSON.stringify({ ...kept, items }))
+      await boot()
+      const before = encoded
+      const result = await askOnce('shop', question)
+      console.log('STRESS:', { total, ms: Math.round(result.ms), encoded: encoded - before, bytes: statSync(cacheFile).size })
+      assert.equal(encoded - before, 1)
+      assert.ok(result.answeredInHook)
+    }
+    assert.deepEqual(errors, [])
+  } finally {
+    await shutdown()
+  }
+}
+
+if (cacheOnly) {
+  await benchmarkCache()
+  process.exit()
+}
 if (coldOnly) {
   await cold()
   process.exit()

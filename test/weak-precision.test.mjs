@@ -5,6 +5,8 @@ import path from 'node:path'
 import test from 'node:test'
 import { loadPlugin, loadPluginFromSource } from '../vendor/plugin-api/testing.mjs'
 import { localPlugin } from '../dev/package-engine.mjs'
+import { corpus } from '../dev/recall-data.mjs'
+import { puzzles } from '../dev/eval/long-precision.mjs'
 
 const NOW = Date.UTC(2026, 11, 26)
 const HOUR = 3_600_000
@@ -70,6 +72,59 @@ async function ask(notes, text, { engine = null, settings = {}, later = false } 
   return { hint, ids: [...hint.matchAll(/id: (\w+)/g)].map((m) => m[1]), sent: engine ? p.native.sent : [] }
 }
 const idsOf = async (...args) => (await ask(...args)).ids
+
+test('failed enhancement withholds a character-only guess, not a literal match or a classic-only answer', async () => {
+  const notes = corpus('words'), text = '种的菜只长叶子'
+  const check = (engine, localModel = 'on') => ask(notes, text, { engine, settings: { localModel, keepDays: 30, keepCount: 100 } })
+  const classic = await check(null)
+  assert.deepEqual(classic.ids, ['C8'])
+  assert.equal((await check(drawn, 'off')).hint, classic.hint)
+  const unsupported = { nativeStart() { throw Error('The plugin brings no program for this computer') } }
+  assert.equal((await check(unsupported)).hint, classic.hint)
+  const invalid = { nativeStart: n => n.say({ ready: true }), nativeSend: ({ id }, n) => n.say({ id, scores: [] }) }
+  for (const [reason, engine] of Object.entries({ ...WITHOUT, invalid })) {
+    if (!engine) continue
+    assert.equal((await check(engine)).hint, '', reason)
+    assert.match((await ask(works, '降息有啥影响吗', { engine })).hint, /月供减少/, reason)
+  }
+  const rejected = await check(judge(() => 0.15))
+  assert.equal(rejected.sent.length, 1)
+  assert.equal(rejected.hint, '')
+})
+
+test('the counting puzzles stay quiet in classic and on timeout, and explicit subjects still match', async () => {
+  for (const { text, target } of puzzles.queries) {
+    assert.deepEqual(await idsOf(puzzles.notes, text), target ? [target] : [], text)
+    const reply = await ask(puzzles.notes, text, { engine: WITHOUT['too slow'] })
+    assert.equal(reply.sent.length, 1, text)
+    assert.deepEqual(reply.ids, target ? [target] : [], text)
+  }
+})
+
+test('long questions need stable evidence but keep independent matches and short paraphrases', async () => {
+  const notes = corpus('words')
+  const settings = { keepDays: 30, keepCount: 100 }
+  for (const [text, id] of [
+    ['一家三口去海边住几天，沙滩和博物馆怎么安排才能让老人小孩都不觉得太累？', null],
+    ['昨晚日志里看到同一个地址一分钟内试了几百次密码，我们不是已经限制过次数了吗，帮我查一下为什么没有挡住', 'A0'],
+    ['日本那边的同事说页面上的日期和货币格式不对，有几处文案还是中文，帮我把漏掉的翻译都找出来', 'B5'],
+    ['种的菜只长叶子', 'C8'],
+    ['里面冻住了抽屉拉不开', 'C11'],
+    ['吉他入门怎么练', null],
+  ]) assert.deepEqual(await idsOf(notes, text, { settings }), id ? [id] : [], text)
+})
+
+test('dropping a competing guess cannot leave just one weak hidden keyword on timeout', async () => {
+  const notes = corpus('words'), settings = { keepDays: 30, keepCount: 100 }
+  const text = '开会时机器像要起飞一样吵'
+  assert.deepEqual(await idsOf(notes, text, { settings }), ['A11', 'C9'])
+  const options = { settings, engine: WITHOUT['too slow'] }
+  const reply = await ask(notes, text, options)
+  assert.equal(reply.sent.length, 1)
+  assert.equal(reply.hint, '')
+  assert.deepEqual(await idsOf(notes, '流水线隔三差五就红', options), ['A7'])
+  assert.deepEqual(await idsOf(notes, '外国人说话太快跟不上', options), ['C10'])
+})
 
 // The reported cases, and others of the same build with words that no list was made from.
 const UNRELATED = [
@@ -335,6 +390,10 @@ test('a drifted title matched through its summary shows only the matching summar
   const router = (await ask(drifted, '路由器接光猫老断')).hint
   assert.match(router, /「周末装修采购清单」（摘要提及：后来转去排查路由器连光猫掉线；id: decor）/)
   assert.doesNotMatch(router, /先列了油漆|桥接模式/)
+  const late = await ask(drifted, '路由器接光猫老断', { engine: WITHOUT['too slow'] })
+  assert.equal(late.sent.length, 1)
+  assert.deepEqual(late.ids, ['decor'])
+  assert.doesNotMatch(late.hint, /摘要提及|油漆|路由器|掉线|桥接模式/)
 
   // Respect attachSummary: false (no snippet when summaries are disabled).
   const pOff = loadPluginFromSource(source, {

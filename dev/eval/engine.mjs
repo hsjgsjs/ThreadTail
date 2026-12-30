@@ -85,17 +85,35 @@ export async function openEngine(folder, archive) {
     return reply.scores
   }
 
-  assert.deepEqual(await receive(READY_MS, 'ready message'), { ready: true })
+  const welcome = await receive(READY_MS, 'ready message')
+  assert.equal(welcome?.ready, true)
+  if (welcome.embed) {
+    assert.equal(welcome.dim, 512)
+    assert.equal(welcome.fmt, 'q16')
+    assert.ok(welcome.modelRevision)
+  }
+  let embedded = 0
   return {
     score,
     /** Requests the worker really answered, and the note scores in them. */
-    get used() { return { requests, pairs } },
+    get used() { return { requests, pairs, embedded } },
     /** For loadPlugin(). A failure cannot reach the caller through the plugin, so it is rethrown by check(). */
     hooks: {
-      nativeStart: native => native.say({ ready: true }),
-      nativeSend: async ({ id, q, docs }, native) => {
+      nativeStart: native => native.say(welcome),
+      nativeSend: async ({ id, q, docs, embed }, native) => {
         try {
-          await native.say({ id, scores: await score({ q, docs }) })
+          if (!welcome.embed) return await native.say({ id, scores: await score({ q, docs }) })
+          assert.ok(embed?.length, 'The new engine must receive embed')
+          const seq = ++serial
+          const answer = receive(REPLY_MS, 'vectors')
+          child.stdin.write(JSON.stringify({ id: seq, embed }) + '\n')
+          const reply = await answer
+          assert.ok(reply?.id === seq && reply.vecs?.length === embed.length &&
+            reply.vecs.every(v => typeof v === 'string' && Buffer.from(v, 'base64').length === 1024))
+          requests++
+          embedded++
+          pairs += embed.length - 1
+          await native.say({ id, vecs: reply.vecs })
         } catch (error) {
           fail(/** @type {Error} */ (error))
           throw error

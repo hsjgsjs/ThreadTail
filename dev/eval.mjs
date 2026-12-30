@@ -5,13 +5,14 @@ import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { parseArgs } from 'node:util'
 import { loadPlugin } from '../vendor/plugin-api/testing.mjs'
-import { NOW } from './recall-data.mjs'
+import { NOW, corpus, rows as paraphrases } from './recall-data.mjs'
 import { suites } from './eval/scenarios.mjs'
 import { compare, compareEnhanced, gates, metrics, scoreTurn } from './eval/score.mjs'
 import { preferences, printPreferences } from './eval/preferences.mjs'
 import { blindSelection, printBlindSelection } from './eval/blind.mjs'
 import { reviewForm, scoreReview } from './eval/review.mjs'
 import { mixed } from './eval/mixed.mjs'
+import { puzzles } from './eval/long-precision.mjs'
 import { drift, leader, printQuality } from './eval/quality.mjs'
 
 // Keep timestamp text in exported review prompts identical across developer machines.
@@ -50,24 +51,59 @@ async function warm(plugin, session) {
 }
 
 /** One set of single first messages, with the engine or without. */
-async function ask({ notes, queries }, enhanced) {
+async function ask({ notes, queries }, enhanced, timeout = false) {
   const rows = []
+  const hooks = timeout ? { nativeStart: n => n.say({ ready: true }), nativeSend() {} } : enhanced ? engine.hooks : {}
   for (const q of queries) {
     const session = { ...base, id: 'q', title: null }
     const plugin = loadPlugin(folder, {
-      now: NOW, settings: { keepDays: 30, keepCount: 100, localModel: enhanced ? 'on' : 'off' }, ...(enhanced ? engine.hooks : {}),
+      now: NOW, settings: { keepDays: 30, keepCount: 100, localModel: enhanced ? 'on' : 'off' }, ...hooks,
       storage: { state: { projects: { shop: 'shop' }, notes: Object.fromEntries(notes.map(n => [n.id, n])) } },
       sessions: notes.map(({ id, title }) => ({ ...base, id, title })),
       sessionsRead: () => { throw Error('unexpected history access') }, modelsAsk: () => { throw Error('unexpected model request') },
     })
     if (enhanced) await warm(plugin, session)
     const before = engine?.used.requests
-    const result = await plugin.hook('session.beforeSend', { sessionId: 'q', session, text: q.text })
+    const pending = plugin.hook('session.beforeSend', { sessionId: 'q', session, text: q.text })
+    if (timeout) {
+      await new Promise(resolve => setImmediate(resolve))
+      await plugin.advance(400)
+    }
+    const result = await pending
     engine?.check()
     const { ids, details } = scoreTurn({ ...q, key: q.text }, result?.attach?.[0]?.text ?? '', notes, new Set())
-    rows.push({ ...q, ids, details, ...(enhanced ? { asked: engine.used.requests > before } : {}) })
+    const asked = timeout ? plugin.native.sent.length === 1 : enhanced && engine.used.requests > before
+    rows.push({ ...q, ids, details, ...(enhanced ? { asked } : {}) })
   }
   return rows
+}
+
+async function checkPuzzles() {
+  let failures = 0
+  console.log('\n长题误召回 · 28 条笔记')
+  const modes = [{ name: '经典', enhanced: false }]
+  if (engine) modes.push({ name: '模拟超时', enhanced: true, timeout: true }, { name: '真实引擎', enhanced: true })
+  for (const { name, enhanced, timeout } of modes) {
+    const rows = await ask(puzzles, enhanced, timeout)
+    const quiet = rows.filter(r => !r.target), wanted = rows.filter(r => r.target)
+    const noisy = quiet.filter(r => r.ids.length), hits = wanted.filter(r => r.ids.length === 1 && r.ids[0] === r.target)
+    console.log('  ' + name + '  误提示 ' + noisy.length + '/' + quiet.length + '，仅命中目标 ' + hits.length + '/' + wanted.length)
+    for (const row of rows) {
+      if ((enhanced && !row.asked) || (row.target ? !hits.includes(row) : row.ids.length) ||
+          row.details.some(id => id !== row.target)) {
+        failures++
+        console.error('  失败', name, row.text, row.ids, row.details)
+      }
+    }
+  }
+  // The cost of filtering pure guesses, isolated from normal engine recall.
+  if (engine) {
+    const set = { notes: corpus('words'), queries: paraphrases.map(({ id, query }) => ({ text: query, target: id })) }
+    const classic = await ask(set, false), late = await ask(set, true, true)
+    const hits = rows => rows.filter(r => r.ids.includes(r.target)).length
+    console.log('  换说法命中（经典 → 所有评分超时） ' + hits(classic) + ' → ' + hits(late) + '/' + late.length)
+  }
+  return failures
 }
 
 async function replay({ name, notes, settings }, chat) {
@@ -103,8 +139,34 @@ async function replay({ name, notes, settings }, chat) {
   return turns
 }
 
+// Simulate worker and plugin lifetimes, but score each question with the
+// packaged engine. These probes all fail with classic-only matching.
+async function checkCachedChats({ notes, PROBES }) {
+  const open = (storage) => loadPlugin(folder, {
+    ...engine.hooks, now: NOW, settings: { localModel: 'on' },
+    sessions: notes.map(({ id, title }) => ({ ...base, id, title })),
+    storage: storage ?? { state: { projects: { shop: 'shop' }, notes: Object.fromEntries(notes.map(n => [n.id, n])) } },
+  })
+  let plugin = open()
+  for (const [i, { text, target }] of PROBES.entries()) {
+    if (i === 2) plugin = open(Object.fromEntries(plugin.storage))
+    const id = 'probe' + i, before = engine.used.embedded
+    const result = await plugin.hook('session.beforeSend', { sessionId: id, session: { ...base, id, title: null }, text })
+    engine.check()
+    assert.equal(engine.used.embedded, before + 1)
+    assert.ok(result?.attach?.[0]?.text.includes('id: ' + target), text)
+    const sent = plugin.native.sent.at(-1).embed
+    if (i === 0) assert.equal(sent.length, notes.length + 1)
+    else assert.deepEqual(sent, [text])
+    await plugin.advance(300001)
+    assert.equal(plugin.native.running, false)
+  }
+  console.log('  首次编码、引擎退出、插件重启均命中目标，后两次只编码问题')
+}
+
 if (values.quality) {
   let failed = values.record ? 0 : printQuality(await ask(mixed, false), false)
+  if (!values.record) failed += await checkPuzzles()
   if (engine) {
     const cold = await import('./eval/cold-chats.mjs')
     // The engine's own opinion, whatever the plugin made of it.
@@ -123,6 +185,7 @@ if (values.quality) {
       console.log('\n冷开场 · 真实打分，模拟时钟')
       const { failures, lines } = await cold.checkColdChats(options => loadPlugin(folder, options), (q, docs) => engine.score({ q, docs }))
       engine.check()
+      if (engine.used.embedded) await checkCachedChats(cold)
       // The unit tests answer with recorded scores. They are worth something only as long as those are true.
       failures.push(...drift(JSON.parse(readFileSync(new URL('./eval/recorded.json', import.meta.url), 'utf8')), scores))
       for (const line of lines) console.log('  ' + line)
@@ -199,7 +262,7 @@ if (values.quality) {
       }
     }
     if (sets) {
-      console.log('\n真实引擎打分 ' + engine.used.requests + ' 次、' + engine.used.pairs + ' 条笔记，其中以上对话 ' + snapshot.scored.length + ' 轮')
+      console.log('\n真实引擎打分 ' + engine.used.requests + ' 次（embed ' + engine.used.embedded + ' 次）、' + engine.used.pairs + ' 条笔记，其中以上对话 ' + snapshot.scored.length + ' 轮')
       console.log('\n独立首句题集（经典 → 增强）')
       for (const [name, { classic: c, enhanced: e }] of Object.entries(snapshot.sets)) {
         console.log('  ' + name + '  命中 ' + c.hits + ' → ' + e.hits + '/' + c.wanted + '，仅目标 ' + c.clean + ' → ' + e.clean +

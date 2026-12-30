@@ -15,9 +15,9 @@ const setting = {
   showWhen: { key: 'semantic', is: true },
   title: { en: 'Local recall mode', 'zh-CN': '本地召回模式' },
   description: {
-    en: 'Switch between the optional 23 MB on-device Chinese semantic model (~50 MB RAM while active, freed after 5 min idle) and classic pure-JS mode (0 extra RAM). Off until chosen on the home page.',
+    en: 'Switch between the optional 23 MB on-device Chinese semantic model (~50 MB while active, note vectors saved locally until disabled or removed) and classic pure-JS mode (0 extra RAM). Off until chosen on the home page.',
     'zh-CN':
-      '在可选的 23 MB 本地中文语义模型（开启约占 50 MB 内存，空闲 5 分钟自动释放）与原版极简模式（0 额外内存）间切换。未选择前默认关闭。',
+      '在可选的 23 MB 本地中文语义模型（运行约 50 MB，笔记向量存于本机，关闭增强或删除笔记时清除）与原版极简模式（0 额外内存）间切换。未选择前默认关闭。',
   },
   options: [
     { value: 'ask', title: { en: 'Choose on home page (off until chosen)', 'zh-CN': '跟随插件首页选择（默认关闭，0 内存）' } },
@@ -79,7 +79,7 @@ export function localPlugin({
   config.description['zh-CN'] =
     '让 AI 在合适时参考同项目的近期对话。仅支持中文语义，内置可选 23 MB 本地模型（默认关闭，安装需原生程序权限）；摘要发给轻量模型，命中线索发给当前模型。'
   manifest.description = config.description.en
-  const source = read('plugin/sh.kettu/main.js') + '\n' + read('native/ranking.js')
+  const source = [read('plugin/sh.kettu/main.js'), read('native/vector-cache.js'), read('native/ranking.js')].join('\n')
   return { manifest, source }
 }
 
@@ -151,7 +151,7 @@ Each platform archive contains LICENSE.bge, LICENSE.json, LICENSE.onnxruntime an
         ],
         [
           '- **Permissions:**',
-          `- **Permissions & platforms:** Requests native execution permission for the optional on-device engine (Linux x64/arm64, Apple Silicon macOS 14+, Windows x64; Intel Mac uses classic mode). Off until enabled; makes no network requests, writes no disk index, and stops on idle (5 min) or cleanup. On macOS, first launch may require allowing the app once in System Settings › Privacy & Security. Prefer not to grant it? Declining keeps your current version without its fixes; install the classic \`threadtail-${CLASSIC_VERSION}.zip\` from GitHub Releases instead. Local notes are stored in plain text.`,
+          `- **Permissions & platforms:** Requests native execution permission for the optional on-device engine (Linux x64/arm64, Apple Silicon macOS 14+, Windows x64; Intel Mac uses classic mode). Off until enabled; computes and saves note vectors locally, without network requests. Idle workers exit after 30 seconds to 5 minutes. Disabling enhancement clears the vector cache. On macOS, first launch may require allowing the app once in System Settings › Privacy & Security. Prefer not to grant it? Declining keeps your current version without its fixes; install the classic \`threadtail-${CLASSIC_VERSION}.zip\` from GitHub Releases instead. Local notes are stored in plain text.`,
         ],
       ],
     ],
@@ -164,7 +164,7 @@ Each platform archive contains LICENSE.bge, LICENSE.json, LICENSE.onnxruntime an
         ],
         [
           '- **权限边界**',
-          `- **权限与平台**：原生增强包安装时需授予原生程序权限，仅在手动开启增强模式时启动，不联网、不落盘索引，空闲 5 分钟或清理记录后立即退出释放内存。支持 Linux (x64/arm64)、Apple Silicon macOS 14+ 与 Windows (x64)，Intel Mac 自动用原版模式；macOS 首次启用若遇系统拦截，在「系统设置 › 隐私与安全性」放行一次后重试即可。不想授予该权限时，拒绝更新会停在旧版、得不到修复，可从 GitHub Releases 改装经典版 \`threadtail-${CLASSIC_VERSION}.zip\`。本机笔记明文存放，随时可清除。`,
+          `- **权限与平台**：原生增强包安装时需授予原生程序权限，仅在手动开启增强模式时启动，笔记向量在本机后台计算并保存，不联网。进程空闲 30 秒到 5 分钟后退出，关闭增强时清除向量缓存。支持 Linux (x64/arm64)、Apple Silicon macOS 14+ 与 Windows (x64)，Intel Mac 自动用原版模式；macOS 首次启用若遇系统拦截，在「系统设置 › 隐私与安全性」放行一次后重试即可。不想授予该权限时，拒绝更新会停在旧版、得不到修复，可从 GitHub Releases 改装经典版 \`threadtail-${CLASSIC_VERSION}.zip\`。本机笔记明文存放，随时可清除。`,
         ],
       ],
     ],
@@ -203,7 +203,7 @@ function main() {
     throw Error(
       'Usage:\n' +
         '  node dev/package-engine.mjs --local <engine.tar.gz|.zip> <folder> [--force] [--trial-title]\n' +
-        '  node dev/package-engine.mjs --release <programs.json> <folder> [--force] [--version 2.0.0]',
+        '  node dev/package-engine.mjs --release <programs.json> <folder> [--force] [--version <version>]',
     )
   }
   const [input, folder] = pos

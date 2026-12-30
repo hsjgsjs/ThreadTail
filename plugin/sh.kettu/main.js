@@ -57,6 +57,7 @@ const RARE = 0.1
  * @property {string} title
  * @property {string} summary
  * @property {string} [words] Other ways to ask about it, used for local matching only.
+ * @property {boolean} [transientWords] Live candidate only. Never persist vectors derived from local cues.
  * @property {string} [agent] Live source agent from Kettu metadata; never persisted.
  * @property {number} at When it last did something.
  * @property {number} turn The last turn the summary covers.
@@ -92,8 +93,10 @@ let previous = new WeakMap()
 /** Redacted topical terms from recent user messages, kept in memory only until summarized.
  * @type {Map<string, { project: string, first: string[], later: string[], at: number }>} */
 const localCues = new Map()
+/** @typedef {'busy' | 'starting' | 'timeout' | 'failed' | 'invalid-response'} FallbackReason */
+/** @typedef {{ kind: 'classic' } | { kind: 'scored', chosen: Note[], weak: boolean } | { kind: 'fallback', reason: FallbackReason }} Refinement */
 /** Optional native semantic hooks supplied only when native/ranking.js is bundled.
- * @type {null | ((query: string, rawInput: string, notes: Note[], chosen: Note[], weak: boolean, literal: Set<string>, max: number, started: number, live: () => boolean, state: State) => Promise<{ chosen: Note[], weak: boolean } | null>)} */
+ * @type {null | ((query: string, rawInput: string, notes: Note[], chosen: Note[], weak: boolean, literal: Set<string>, max: number, started: number, live: () => boolean, state: State) => Promise<Refinement>)} */
 let refineLocal = null
 /** @type {null | ((state: State, zh: boolean) => Promise<import('../../vendor/plugin-api/index.d.ts').PageBlock[]>)} */
 let localModeBlocks = null
@@ -101,13 +104,22 @@ let localModeBlocks = null
 let handleLocalModeAction = null
 /** @type {null | (() => Promise<void>)} */
 let stopLocal = null
-/** Ends the optional worker process, and with it every note text and vector it still has in memory. */
-function wipeLocal() {
-  if (stopLocal) void stopLocal()
-}
 /** Has the worker drop only what it holds of notes that are gone. It ends as above if it cannot confirm that.
  * @type {null | ((state: State) => void)} */
 let trimLocal = null
+/** @type {null | {
+ *   clean: (state: State, kind: 'removed' | 'all' | 'details', id?: string) => Promise<void>,
+ *   changed: (id: string) => void, incomplete: () => boolean,
+ *   foreground: () => () => void,
+ *   prepare: (state: State, project: string, id: string, mask: number, revision: number) => void,
+ *   backfill: (ids?: string[]) => void
+ * }} */
+let localVectors = null
+
+/** @param {boolean} zh */
+function cleanupResult(zh) {
+  return localVectors?.incomplete() ? { error: zh ? '本机向量缓存清理未完成，将重试。' : 'Local vector cleanup incomplete. Will retry.' } : {}
+}
 /** @param {{ projectKey: string | null }} session */
 const keyOf = ({ projectKey }) => projectKey ?? NO_PROJECT
 
@@ -327,8 +339,8 @@ async function prune(added = false) {
   state.notes = kept
   // One in, one out is the daily course of a full project. Anything else ends the worker for good.
   if (removed) {
-    if (added && gone === 1 && over === 1 && trimLocal) trimLocal(state)
-    else wipeLocal()
+    const stopping = added && gone === 1 && over === 1 && trimLocal ? trimLocal(state) : stopLocal?.()
+    await Promise.all([stopping, localVectors?.clean(state, 'removed')])
   }
   state.seen = state.seen.slice(-500)
   state.forgotten = state.forgotten.slice(-500)
@@ -365,14 +377,14 @@ const SKIP = {
 
 /** Drops a note whose session is gone or belongs elsewhere now, from memory too.
  * @param {State} state @param {Note} note */
-function discard(state, note) {
+async function discard(state, note) {
   delete state.notes[note.id]
   previous.delete(note)
   vectors.delete(note)
   localCues.delete(note.id)
   // Outstanding confirmations may still hold this object until the next refresh.
   note.title = note.summary = note.words = ''
-  wipeLocal()
+  await Promise.all([stopLocal?.(), localVectors?.clean(state, 'removed')])
 }
 
 /** Fail closed for this request, but do not discard notes on a temporary error.
@@ -383,15 +395,17 @@ async function verify(state, note, attempt) {
     const session = await kettu.call('sessions.get', note.id)
     if (!current(state, note)) return false
     if (session.origin !== 'user' || keyOf(session) !== note.project) {
-      discard(state, note)
+      await discard(state, note)
       return false
     }
     if (TEMPORARY.test(session.title ?? '')) {
       if (attempt) attempt.reason = 'temporary'
-      exclude(state, note.id)
+      await exclude(state, note.id)
       return false
     }
-    note.title = tidy(session.title ?? '', TITLE_CHARS)
+    const title = tidy(session.title ?? '', TITLE_CHARS)
+    if (title !== note.title) localVectors?.changed(note.id)
+    note.title = title
     if (session.archived || busy(session)) {
       if (attempt) attempt.reason = session.archived ? 'archived' : 'busy'
       return false
@@ -405,7 +419,7 @@ async function verify(state, note, attempt) {
     if (gone && current(state, note)) {
       state.links = state.links.filter(([to]) => to !== note.id)
       state.muted = state.muted.filter(id => id !== note.id)
-      discard(state, note)
+      await discard(state, note)
     }
     return false
   }
@@ -475,7 +489,7 @@ async function fill() {
       .slice(0, most)
     for (const { id, title, at } of earlier) {
       if (TEMPORARY.test(title)) {
-        exclude(state, id)
+        await exclude(state, id)
         continue
       }
       state.notes[id] = { id, project: key, title: tidy(title, TITLE_CHARS), summary: '', words: '', at, turn: 0, dirty: false, tries: 0 }
@@ -816,6 +830,11 @@ function related(text, notes, filterVague, casual, follow = false, question = nu
   // Keep exact weak-hit tokens so the semantic pass can test the rest of the question.
   /** @type {Map<Note, string[]>} */
   const matches = new Map()
+  // A long message may share independent words without qualifying for
+  // automatic attachment. Keep this evidence for checking a vector winner
+  // only. It must never nominate a candidate on its own.
+  /** @type {Set<Note>} */
+  const corroborated = new Set()
   /** Characters by note id that were refused as evidence. Likeness may not rest on them either.
    * @type {Map<string, string>} */
   const spent = new Map()
@@ -858,6 +877,7 @@ function related(text, notes, filterVague, casual, follow = false, question = nu
       }
       const maybe = telling && !strong && !firmOnly && !elsewhere && !onlyWhen(kept)
       if (filterVague && maybe) matches.set(note, query.filter(word => kept.has(word)))
+      if (firmOnly && telling && !elsewhere && count >= bar && !onlyCircumstances([...kept])) corroborated.add(note)
       // A name says more than a stray pair of characters, however rare that is.
       const named = maybe && !!question && [...kept].some(word => /^[a-z]/.test(word))
       return { note, strong, firm, maybe, score, hideDetail, named }
@@ -865,7 +885,7 @@ function related(text, notes, filterVague, casual, follow = false, question = nu
     .sort((a, b) => Number(b.named) - Number(a.named) || b.score - a.score || b.note.at - a.note.at)
   const firm = found.some(one => one.firm && one.strong)
   return {
-    matches, frequent, firm, spent,
+    matches, corroborated, frequent, firm, spent,
     // Next to a firm match, one that is not is only a guess.
     sure: found.filter(one => firm ? (one.firm && one.strong) : one.strong)
       .map(({ note, hideDetail }) => hideDetail ? { ...note, summary: '' } : note),
@@ -1086,14 +1106,18 @@ function supportsPhrase(text, hits, { note, fields }) {
   return score >= (fields.length === 3 ? 0.12 : 0.20)
 }
 
-/** For a borderline two-field match, drop its most influential shared character.
+const MIN_SIMILARITY = 0.26
+const STRONG_SIMILARITY = 0.35
+
+/** For a borderline match or a long question, drop the most influential shared character.
  * If the rest of the query favors several other notes, a lone character was misleading.
- * @param {string} text @param {Candidate} winner @param {Candidate[]} ranked @param {number} gap @param {number} started */
-function stableMatch(text, winner, ranked, gap, started) {
+ * @param {string} text @param {Candidate} winner @param {Candidate[]} ranked @param {number} gap @param {number} started
+ * @param {boolean} [long] */
+function stableMatch(text, winner, ranked, gap, started, long = false) {
   const { note, fields } = winner
   const source = note.title + note.summary + (note.words ?? '')
   let weakest = Infinity
-  let titleHit = false
+  let titleHits = 0
   let shared = 0
   /** @type {Vector | undefined} */
   let rest
@@ -1101,7 +1125,7 @@ function stableMatch(text, winner, ranked, gap, started) {
     if (c < '\u3400' || c > '\u9fff' || HAN_SKIP.has(c) || !source.includes(c) || !characterVector(c)) continue
     if (Date.now() - started > SEMANTIC_MS) return false
     shared++
-    titleHit ||= note.title.includes(c)
+    if (note.title.includes(c)) titleHits++
     const left = embedding(text.replaceAll(c, ''))
     if (!left.norm || left.count < 4) return false
     const score = measure(left, fields).score
@@ -1111,7 +1135,10 @@ function stableMatch(text, winner, ranked, gap, started) {
     }
   }
   // One shared character or no title overlap needs a clearer lead.
-  if (!rest || weakest < 0.15 || ((shared < 2 || !titleHit) && gap < 0.10)) return false
+  if (!rest || weakest < 0.15 || ((shared < 2 || !titleHits) && gap < 0.10)) return false
+  // Summary and generated terms can both echo stray characters. On a long
+  // question the title must help and the remaining match must still be strong.
+  if (long && (titleHits < 2 || weakest < STRONG_SIMILARITY)) return false
   let ahead = 0
   for (const other of ranked) {
     if (Date.now() - started > SEMANTIC_MS) return false
@@ -1170,11 +1197,14 @@ function standsAlone(question, note, stored, refused = '') {
 
 /** Do not choose from a partially scanned project.
  * @param {string} text @param {Note[]} notes @param {ReturnType<typeof related>} evidence
- * @param {number} started @param {State} state */
-function semanticMatches(text, notes, { maybe, matches, frequent }, started, state) {
+ * @param {number} started @param {State} state
+ * @param {{ doubtful: Set<string> } | null} automatic Evidence needed only for unsolicited hints. */
+function semanticMatches(text, notes, { maybe, matches, corroborated, frequent }, started, state, automatic) {
   if (!/[\u3400-\u9fff]/.test(text)) return maybe
   const question = focus(text)
   const query = embedding(question)
+  // A short question isolated from a long preamble is still a short question.
+  const long = automatic && query.count >= 16
   const canRank = query.count >= 3 && query.count <= 32 && query.norm > 0 &&
     (question.length <= 100 || (!/[a-z0-9_]{60}/i.test(question) && (question.match(/[\u3400-\u9fff]/g) ?? []).length <= 80))
   /** @type {Candidate[]} */
@@ -1207,6 +1237,12 @@ function semanticMatches(text, notes, { maybe, matches, frequent }, started, sta
     if (canRank) ranked.push(candidate)
     const hits = matches.get(note)
     if (hits) {
+      // A lone pair in hidden keywords (e.g. 机器) below the semantic floor
+      // cannot settle a disagreement with another candidate on timeout.
+      if (automatic && canRank && candidate.score < MIN_SIMILARITY && hits.length === 1 &&
+          /^[\u3400-\u9fff]{2}$/.test(hits[0]) && !note.title.includes(hits[0]) && !note.summary.includes(hits[0])) {
+        automatic.doubtful.add(note.id)
+      }
       const local = text.length > 100 && hits.length === 1
         ? text.split(/[。！？!?\n]/).find(s => s.includes(hits[0]) && s.length >= 6) : ''
       if (!supportsPhrase(local || text, hits, candidate)) rejected.add(note)
@@ -1220,11 +1256,22 @@ function semanticMatches(text, notes, { maybe, matches, frequent }, started, sta
   if (!winner || rejected.has(winner.note) || kept.includes(winner.note)) return kept
   const { note, fields, score, support } = winner
   const gap = score - Math.max(0, ranked[1]?.score ?? 0)
+  // In a long question many notes resemble it by chance. Before a title
+  // shortcut or a pair of near-ties can win, require an unambiguous outlier.
+  if (long && !matches.has(note) && !corroborated.has(note)) {
+    if (score < 0.38 || gap < 0.10) return kept
+    if (ranked.length >= 5) {
+      const middle = ranked.length >> 1
+      const median = (ranked[middle].score + ranked[(ranked.length - 1) >> 1].score) / 2
+      if (score - median < 0.20) return kept
+    }
+    if (!stableMatch(text, winner, ranked, gap, started, true)) return kept
+  }
   if (gap < 0.04) {
     // A shared topic in both titles backs a small shortlist. A vector tie
     // without that literal evidence remains silent, as do low scores.
     const runner = ranked[1]
-    if (kept.length || !runner || runner.score < 0.35 || rejected.has(runner.note)) return kept
+    if (kept.length || !runner || runner.score < STRONG_SIMILARITY || rejected.has(runner.note)) return kept
     const left = new Set(terms(note.title))
     const right = new Set(terms(runner.note.title))
     const linked = terms(text).some(t => t && !VAGUE.has(t) && !ASPECTS.has(t) && !CIRCUMSTANCES.has(t) && !frequent(t) && left.has(t) && right.has(t))
@@ -1241,8 +1288,8 @@ function semanticMatches(text, notes, { maybe, matches, frequent }, started, sta
       Math.abs(text.indexOf(a) - text.indexOf(b)) > 1))
     if (spaced && (common.length >= 3 || fields.length >= 2)) return [note]
   }
-  if (score < 0.35) {
-    if (notes.length < 3 || score < 0.26) return kept
+  if (score < STRONG_SIMILARITY) {
+    if (notes.length < 3 || score < MIN_SIMILARITY) return kept
     if (small && (score < 0.30 || gap < 0.08 || support < 0.24)) return kept
     if (fields.length === 3) {
       const source = note.title + note.summary + (note.words ?? '')
@@ -1429,11 +1476,11 @@ function declines(text, later) {
 }
 
 /** @param {State} state @param {string} id */
-function exclude(state, id) {
+async function exclude(state, id) {
   if (!state.excluded.includes(id)) state.excluded.push(id)
   delete state.notes[id]
   localCues.delete(id)
-  wipeLocal()
+  await Promise.all([stopLocal?.(), localVectors?.clean(state, 'removed')])
 }
 
 // General knowledge, standalone utility tasks and explicitly separate greenfield work
@@ -1706,6 +1753,7 @@ async function available(state, project, except, summaries, quoted, days, count,
       summary: !follow && detail ? note.summary : '',
       summaryText: follow && detail ? note.summary : '',
       words: !follow && detail && note.words ? note.words : fallback,
+      ...(fallback ? { transientWords: true } : {}),
     }]
   }).sort((a, b) => b.at - a.at)
 }
@@ -2003,7 +2051,7 @@ kettu.on('session.beforeSend', async ({ sessionId, session, text }) => {
   if (!session || session.origin !== 'user' || !(keyOf(session) in state.projects)) return
   if (state.excluded.includes(sessionId)) return
   if (TEMPORARY.test(text ?? '') || TEMPORARY.test(session.title ?? '')) {
-    exclude(state, sessionId)
+    await exclude(state, sessionId)
     await save()
     return
   }
@@ -2015,6 +2063,7 @@ kettu.on('session.beforeSend', async ({ sessionId, session, text }) => {
     if (state.seen.length > 500) state.seen = state.seen.slice(-500)
   }
   let changed = !seen
+  let leave
   try {
     if (!text) return
     const input = text.replace(ATTACHED, '')
@@ -2051,7 +2100,9 @@ kettu.on('session.beforeSend', async ({ sessionId, session, text }) => {
       }
       if (!followCandidate(query, intent)) return
     }
-    const match = await matchHint(state, keyOf(session), sessionId, query, intent, started, browse, follow, /[\u3400-\u9fff]/.test(start), session.agent ?? '', revision, summarizeOn, keywordsOn, opening(input, QUERY_CHARS * 2))
+    const zh = /[\u3400-\u9fff]/.test(start)
+    if (!follow && !browse && !intent && zh) leave = localVectors?.foreground()
+    const match = await matchHint(state, keyOf(session), sessionId, query, intent, started, browse, follow, zh, session.agent ?? '', revision, summarizeOn, keywordsOn, opening(input, QUERY_CHARS * 2))
     if (!match || !currentReceiver(state, sessionId, keyOf(session)) || match.revision !== preferenceRevision) return
     if (match.selected.some(n => !n || !current(state, n))) return
     const sourceId = match.ids[0]
@@ -2064,6 +2115,7 @@ kettu.on('session.beforeSend', async ({ sessionId, session, text }) => {
     changed = true
     return { attach: [{ title: match.title, text: match.text }] }
   } finally {
+    leave?.()
     // Keep storage off the hook's critical path. In-memory deduplication is synchronous.
     if (changed) save().catch(error => console.warn(`Could not save: ${error}`))
   }
@@ -2086,6 +2138,11 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   if (!attach || (follow && (!adaptive || !allowFollow)) || preferenceRevision !== revision) return
   // Automatic follow-ups rank live titles first; up-to-date saved summaries only serve as a
   // strict title-aligned fallback and are never attached on follow-up turns.
+  if (localVectors && adaptive && semantic && !strict && !intent && !browse && !follow && zh &&
+      !progressTopic(query) && !skipAutomatic(query)) {
+    const mask = 1 | (summaries && show ? 2 : 0) | (summaries && keywords ? 4 : 0)
+    localVectors.prepare(state, project, sessionId, mask, revision)
+  }
   let notes = await available(state, project, sessionId, summaries, !!intent?.title, days, count, started, follow)
   if (preferenceRevision !== revision || !currentReceiver(state, sessionId, project) || !notes.length) return
   const sources = new Map(notes.map(n => [n.id, n.source]))
@@ -2137,6 +2194,8 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   let spent = new Map()
   /** Weak matches that had at least one non-refused lexical word in common. @type {Set<string>} */
   const lexicalWeak = new Set()
+  /** @type {Set<string>} */
+  const doubtful = new Set()
   /** @type {Note[]} */
   let chosen = []
   /** Matches by a technical name or two separate points, even where they are too weak to claim much.
@@ -2182,6 +2241,7 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
       const { sure, maybe, matches, firm } = evidence
       spent = evidence.spent
       for (const n of matches.keys()) lexicalWeak.add(n.id)
+      for (const n of evidence.corroborated) lexicalWeak.add(n.id)
       for (const { id } of sure) literal.add(id)
       for (const n of maybe) if (matches.get(n)?.some(t => /^[a-z]/.test(t))) literal.add(n.id)
       // Strict mode promises clear literal matches. Generated keywords or two stray pairs are not.
@@ -2205,7 +2265,7 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
         weak = true
         // Preserve final question marks that continuation parsing strips from a topic.
         const semanticText = core?.parted ? core.subject : proseOf(query.length > 100 ? query : topic)
-        chosen = useSemantic ? semanticMatches(semanticText, notes, evidence, started, state)
+        chosen = useSemantic ? semanticMatches(semanticText, notes, evidence, started, state, intent || status ? null : { doubtful })
           .filter(n => matches.has(n) || standsAlone(core, n, state.notes[n.id], evidence.spent.get(n.id))) : maybe
         // A single Chinese pair in a longer status topic ("乱码" in "表格乱码")
         // cannot by itself identify the work. Keep strong or independent semantic evidence.
@@ -2220,11 +2280,22 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   }
   // "计划进展如何" has no subject to compare.
   const hasSubject = !core || core.size > 0 || core.names.size > 0
+  let fallback = false
   if (refineLocal && useSemantic && !browse && !intent && !status && !wide && !strict && !follow && zh && hasSubject) {
     const live = () => revision === preferenceRevision && currentReceiver(state, sessionId, project)
     const backed = new Set(chosen.filter(n => !weak || literal.has(n.id) || lexicalWeak.has(n.id)).map(n => n.id))
     const refined = await refineLocal(query, rawInput, notes, chosen, weak, literal, max, started, live, state)
-    if (refined && live()) {
+    if (!live()) return
+    if (refined.kind === 'fallback') {
+      // An eligible question got no answer. Keep only live lexical matches,
+      // never a guess supplied solely by character vectors.
+      fallback = true
+      const competing = chosen.some(n => !backed.has(n.id))
+      chosen = chosen.filter(n => {
+        const source = sources.get(n.id)
+        return backed.has(n.id) && !(competing && doubtful.has(n.id)) && !!source && current(state, source)
+      })
+    } else if (refined.kind === 'scored') {
       chosen = refined.chosen.filter((n) => {
         const s = sources.get(n.id)
         return !!s && current(state, s) && (backed.has(n.id) || standsAlone(core, n, s, spent.get(n.id)))
@@ -2243,7 +2314,7 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   /** @type {Row[]} */
   const rows = named.map((n) => {
     if (!(weak || follow || (!wide && !upheld(n, said, !!intent, notes)))) return n
-    const cue = !follow && !wide && !status ? summaryCue(n, allowedSummary.get(n.id) ?? '', said, notes, core ?? question) : ''
+    const cue = !fallback && !follow && !wide && !status ? summaryCue(n, allowedSummary.get(n.id) ?? '', said, notes, core ?? question) : ''
     return { ...n, summary: '', faint: true, ...(cue ? { cue } : {}) }
   })
   const kind = follow ? 'weak' : intent ? 'resume' : rows.every(n => n.faint) ? 'weak' : wide ? 'normal' : 'strong'
@@ -2262,7 +2333,7 @@ kettu.on('session.turnEnded', async ({ session }) => {
   if (session.origin !== 'user' || !(keyOf(session) in state.projects)) return
   if (state.forgotten.includes(session.id) || state.excluded.includes(session.id)) return
   if (TEMPORARY.test(session.title ?? '')) {
-    exclude(state, session.id)
+    await exclude(state, session.id)
     await save()
     return
   }
@@ -2278,7 +2349,9 @@ kettu.on('session.turnEnded', async ({ session }) => {
     dirty: true,
     tries: 0,
   }
-  if (had && had.project !== keyOf(session)) wipeLocal()
+  if (had && had.project !== keyOf(session)) {
+    await Promise.all([stopLocal?.(), localVectors?.clean(state, 'removed', session.id)])
+  } else if (had) localVectors?.changed(session.id)
   if (had?.summary && !had.dirty && had.turn > 0 && had.project === keyOf(session) && !had.waiting) {
     previous.set(state.notes[session.id], { summary: had.summary, words: had.words })
   }
@@ -2292,8 +2365,11 @@ kettu.on('session.renamed', async ({ session }) => {
   const state = await load()
   const note = state.notes[session.id]
   if (!note || !current(state, note) || keyOf(session) !== note.project) return
-  if (TEMPORARY.test(session.title ?? '')) exclude(state, session.id)
-  else note.title = tidy(session.title ?? '', TITLE_CHARS)
+  if (TEMPORARY.test(session.title ?? '')) await exclude(state, session.id)
+  else {
+    note.title = tidy(session.title ?? '', TITLE_CHARS)
+    localVectors?.changed(note.id)
+  }
   await save()
 })
 
@@ -2431,7 +2507,7 @@ async function summarize(note, run, attempt) {
   // Earlier sessions can predate installation or a missed beforeSend event.
   if (turns.some(({ user }) => TEMPORARY.test(user))) {
     attempt.reason = 'temporary'
-    exclude(state, note.id)
+    await exclude(state, note.id)
     return null
   }
   if (turns.length && turns[0].number !== 1) {
@@ -2584,6 +2660,7 @@ async function write(note, run, attempt) {
     delete note.deferred
     delete note.waiting
     Object.assign(note, done, { dirty: false, tries: 0 })
+    localVectors?.changed(note.id)
     if (note.summary || note.words || note.dull) localCues.delete(note.id)
     attempt.written = !!done.summary
     return true
@@ -2635,6 +2712,8 @@ async function writeDue(most, offer) {
       // Each active check reserves one possible request and one result. A paid dash
       // consumes only the former, a locally reused summary only the latter. Finish
       // the newest eligible chats even when an older one would be faster to read.
+      /** @type {string[]} */
+      const writtenIds = []
       let active = 0, settledRequests = 0
       const work = async () => {
         while (!run.failed && !run.stopped && run.sent < run.max) {
@@ -2650,7 +2729,10 @@ async function writeDue(most, offer) {
           }
           active--
           if (attempt.sent) settledRequests++
-          if (attempt.written) run.written++
+          if (attempt.written) {
+            run.written++
+            writtenIds.push(note.id)
+          }
           else if (run.manual) {
             const reason = run.stopped ? 'stopped' : attempt.reason
             run.skips.set(reason, (run.skips.get(reason) ?? 0) + 1)
@@ -2666,6 +2748,7 @@ async function writeDue(most, offer) {
         }
         lastManual = run
       }
+      if (writtenIds.length && !waking) localVectors?.backfill(writtenIds)
       // A separate Save click can ask for normal backfill. Never replay a manual offer.
       offer = undefined
     } while (again)
@@ -2694,6 +2777,7 @@ kettu.on('background.wake', async () => {
     await fill()
     await save()
     await writeDue(PER_WAKE)
+    localVectors?.backfill()
   } finally {
     waking = false
   }
@@ -3089,7 +3173,11 @@ kettu.on('view.action', async ({ action, row, values, locale }) => {
     await prune()
     await fill()
     await save()
-    if (removedProject && stopLocal) await stopLocal()
+    if (removedProject && stopLocal) {
+      await stopLocal()
+      await localVectors?.clean(state, 'removed')
+      if (localVectors?.incomplete()) return cleanupResult(zh)
+    }
     const count = Object.keys(state.projects).length
     const held = Object.keys(state.notes).length
     const writingEnabled = await on('summarize', true)
@@ -3108,8 +3196,11 @@ kettu.on('view.action', async ({ action, row, values, locale }) => {
       state.notes[note.id] = { ...note, summary: '', words: '', waiting: true, dirty: false, dull: false }
     }
     state.trouble = ''
+    const cleaning = localVectors?.clean(state, 'details')
     await save()
     if (stopLocal) await stopLocal()
+    await cleaning
+    if (localVectors?.incomplete()) return cleanupResult(zh)
     return { notice: zh ? '已清除摘要和关键词，可手动补齐或等待新消息。' : 'Cleared. Fill gaps manually or wait for new turns.' }
   }
   if (action !== 'clear' && !(action === 'forget' && row)) return { error: `No action ${action}` }
@@ -3120,9 +3211,11 @@ kettu.on('view.action', async ({ action, row, values, locale }) => {
   }
   if (action === 'clear') localCues.clear()
   state.forgotten.push(...gone)
+  const cleaning = localVectors?.clean(state, action === 'clear' ? 'all' : 'removed')
   await save()
   if (stopLocal) await stopLocal()
-  return {}
+  await cleaning
+  return cleanupResult(zh)
 })
 
 // BEGIN GENERATED HAN VECTORS

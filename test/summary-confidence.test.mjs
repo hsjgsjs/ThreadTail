@@ -1,7 +1,6 @@
 // When a chat may give its summary along with its title, in either mode. The scores marked as real were taken from
 // the bundled model once, so these cases hold without starting it. Fictional restaurant notes.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import vm from 'node:vm'
 import { loadPluginFromSource } from '../vendor/plugin-api/testing.mjs'
@@ -80,12 +79,11 @@ async function answer(text, scores, more = {}) {
 // The decision itself, without the matching before it. Other rules may already keep a question from getting this
 // far. It has to hold for whatever does.
 const inner = (() => {
-  const main = readFileSync(new URL('../plugin/sh.kettu/main.js', import.meta.url), 'utf8')
-  const ranking = readFileSync(new URL('../native/ranking.js', import.meta.url), 'utf8')
+  const ranking = source.source
   const mark = '  function decide(pool,'
   assert.equal(ranking.split(mark).length, 2, 'decide() moved')
   const context = vm.createContext({ kettu: { on() {}, call: async () => null }, console, setTimeout() {}, clearTimeout() {} })
-  vm.runInContext(main + ranking.replace(mark, '  globalThis.decide = decide\n' + mark) + '\n;Object.assign(globalThis, { upheld, contradicts })', context)
+  vm.runInContext(ranking.replace(mark, '  globalThis.decide = decide\n' + mark) + '\n;Object.assign(globalThis, { upheld, contradicts })', context)
   return context
 })()
 /** Chats that decide() names, and those that may give a summary in the end. `read` is what the engine was given. */
@@ -323,7 +321,10 @@ test('a long message and a late answer never give a summary', async () => {
   const late = make({ during: (p) => { p.clock.now += 450 } })
   const hint = await ask(late)
   assert.equal(late.native.sent.length, 1)
-  assert.deepEqual([idsOf(hint), told(hint)], [['m9'], []])
+  // This paraphrase has no accepted word in common with m9. An on-time
+  // model may confirm it, but a late answer cannot validate even the title.
+  assert.deepEqual(idsOf(await ask(make({ settings: { localModel: 'off' } }))), ['m9'])
+  assert.equal(hint, '')
   assert.deepEqual(judge(ASKED, REAL), [['m9'], ['m9']])
   assert.deepEqual(judge(ASKED, REAL, { started: Date.now() - 450 }), [['m9'], []])
 })
