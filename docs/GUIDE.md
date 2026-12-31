@@ -47,6 +47,12 @@ Requires **Kettu 0.1.109** or later. No project is selected on first install.
 
 Upgrading the native build from 2.0.0 requires no new permissions. When switching from classic to native, Kettu asks you to approve `native`. To stay on classic, install the classic ZIP and review your projects and settings.
 
+### Expanding history
+
+**Keep in each project** and **Forget after** determine which sessions are kept. **Summaries for earlier sessions** sets how many of the most recent retained sessions to check for missing summaries. To cover the latest 50 sessions, set both counts to 50 and allow enough days.
+
+Increasing either retention limit rescans selected projects on the next background wake (normally every 10 minutes), preserving existing summaries. Projects saved without scan limits in older versions also get one rescan. Background work processes up to 5 sessions per wake across all projects. To start sooner, save the same project selection again. With summaries enabled, this can incur model charges immediately.
+
 ### Deletion & Cleanup
 
 - Deleting a Kettu chat removes its local title, summary, and keywords when you open the plugin page or at the next background wake (normally every 10 minutes).

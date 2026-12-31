@@ -717,6 +717,58 @@ const earlier = (count) => {
 const summed = (plugin) => Object.values(kept(plugin)).filter(({ summary }) => summary).length
 const look = async (plugin) => (await plugin.hook('view.data', { view: 'home', params: {}, locale: 'zh-CN' })).blocks
 
+test('raising retention from 30 to 50 fetches older chats once and only summarizes the gaps', async () => {
+  const data = earlier(60)
+  let scans = 0
+  const p = fresh({ ...data, settings: { fill: 30, dailyLimit: 200 }, sessionsList: opts => {
+    if (opts.projectKey === 'shop') scans++
+    return data.sessions
+  } })
+  await choose(p, ['shop'])
+  await p.advance(60 * MINUTE)
+  assert.equal(summed(p), 30)
+  p.setSetting('fill', 50)
+  p.setSetting('keepCount', 50)
+  await p.emit('settings.changed', { key: 'keepCount', secret: false, value: 50 })
+  await p.advance(10 * MINUTE)
+  assert.equal(Object.keys(kept(p)).length, 50)
+  assert.equal(summed(p), 35)
+  await p.advance(40 * MINUTE)
+  assert.equal(summed(p), 50)
+  assert.equal(p.questions.length, 50)
+  assert.equal(scans, 2)
+})
+
+test('an already enlarged project from an older version recovers on save without losing existing notes', async () => {
+  const data = earlier(60)
+  const notes = data.sessions.slice(0, 31).map(s => note(s.id, s.title, '原摘要', { at: s.updatedAt }))
+  const storage = state(notes, { filled: ['shop'], forgotten: ['s31'], excluded: ['s32'] })
+  data.sessions[33].title = '[临时] 私事'
+  const p = fresh({ ...data, storage, settings: { keepCount: 50, fill: 0 } })
+  await choose(p, ['shop'])
+  await p.advance(20 * MINUTE)
+  assert.equal(Object.keys(kept(p)).length, 50)
+  assert.equal(kept(p).s30.summary, '原摘要')
+  assert.ok(kept(p).s52)
+  for (const id of ['s31', 's32', 's33', 's53']) assert.ok(!kept(p)[id])
+  assert.equal(p.questions.length, 0)
+})
+
+test('expanding the age window restores eligible older titles after pruning and restart', async () => {
+  const data = earlier(4)
+  data.sessions.forEach((s, i) => { s.updatedAt = NOW - [1, 4, 8, 16][i] * DAY })
+  const p = fresh({ ...data, settings: { summarize: false } })
+  await choose(p, ['shop'])
+  assert.equal(Object.keys(kept(p)).length, 3)
+  p.setSetting('keepDays', 5)
+  await look(p)
+  assert.equal(Object.keys(kept(p)).length, 2)
+  const restarted = fresh({ ...data, storage: Object.fromEntries(p.storage), settings: { summarize: false, keepDays: 14 } })
+  await restarted.advance(10 * MINUTE)
+  assert.deepEqual(Object.keys(kept(restarted)), ['s0', 's1', 's2'])
+  assert.equal(restarted.questions.length, 0)
+})
+
 test('the default immediately backfills only the five latest idle chats', async () => {
   const plugin = fresh(earlier(20))
   await choose(plugin, ['shop'])

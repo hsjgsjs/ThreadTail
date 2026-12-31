@@ -79,6 +79,7 @@ const RARE = 0.1
  * @property {{ day: string, count: number }} spent
  * @property {Record<string, string>} projects The projects the user ticked: their names by key.
  * @property {string[]} filled The ticked projects whose earlier sessions were taken in.
+ * @property {{ days: number, perProject: number }} [fillRange] Retention bounds covered by those scans.
  * @property {string} trouble Why the last summary failed; empty when it did not.
  * @property {'on' | 'off'} [localMode] User's choice on the home page for the optional local semantic engine.
  * @property {boolean} [noEngine] The last try to start that engine found none for this computer.
@@ -306,11 +307,23 @@ const tidy = (text, max) => cut(hide(hide(text).replace(/[<>`「」\[\]]/g, ' ')
 
 // Forgetting ---------------------------------------------------------------------------------------
 
+/** A narrower window can prune notes even on a page open. Remember it so expanding again
+ * after a restart rechecks history. Older versions recorded only project keys, so scan once.
+ * @param {State} state */
+async function retention(state) {
+  const [days, perProject] = await Promise.all([number('keepDays', 14), number('keepCount', 30)])
+  const range = state.fillRange
+  if (range && days === range.days && perProject === range.perProject) return range
+  if (!range || days > range.days || perProject > range.perProject) state.filled = []
+  state.fillRange = { days, perProject }
+  return state.fillRange
+}
+
 /** Drops what is too old or too much: by age, then by project, then over all.
  * @param {boolean} [added] Whether a new chat was just noted, which may push out the oldest one. */
 async function prune(added = false) {
   const state = await load()
-  const [days, perProject] = await Promise.all([number('keepDays', 14), number('keepCount', 30)])
+  const { days, perProject } = await retention(state)
   const oldest = Date.now() - days * DAY
   /** @type {Map<string, number>} */
   const counts = new Map()
@@ -466,13 +479,12 @@ function checkNotes(state) {
 }
 
 /**
- * Takes in the sessions there were before their project was ticked, once: the titles of as many as
- * are kept, which costs nothing, and of the latest few a summary, which the next wakes write.
+ * Import titles on first selection and when retention expands. Summary work is scheduled separately.
  */
 async function fill() {
   const state = await load()
-  const oldest = Date.now() - (await number('keepDays', 14)) * DAY
-  const most = await number('keepCount', 30)
+  const range = await retention(state)
+  const oldest = Date.now() - range.days * DAY
   state.filled = state.filled.filter((key) => key in state.projects)
   for (const key of Object.keys(state.projects)) {
     if (state.filled.includes(key)) continue
@@ -480,21 +492,26 @@ async function fill() {
       limit: 200,
       ...(key === NO_PROJECT ? {} : { projectKey: key }),
     })
-    if (!(key in state.projects)) continue
+    if (!(key in state.projects) || range !== state.fillRange) continue
     const earlier = sessions
       .filter((session) => keyOf(session) === key && session.origin === 'user' && session.title)
       .map((session) => ({ id: session.id, title: session.title ?? '', at: session.lastTurn?.endedAt ?? session.updatedAt }))
-      .filter(({ id, at }) => at >= oldest && !state.notes[id] && !state.forgotten.includes(id) && !state.excluded.includes(id))
+      .filter(({ at }) => at >= oldest)
       .sort((a, b) => b.at - a.at)
-      .slice(0, most)
+    let count = 0
     for (const { id, title, at } of earlier) {
+      if (count >= range.perProject || !(key in state.projects) || range !== state.fillRange) break
+      if (state.forgotten.includes(id) || state.excluded.includes(id)) continue
       if (TEMPORARY.test(title)) {
         await exclude(state, id)
         continue
       }
+      // Already retained sessions occupy a slot but keep their summary and pending work.
+      count++
+      if (state.notes[id]) continue
       state.notes[id] = { id, project: key, title: tidy(title, TITLE_CHARS), summary: '', words: '', at, turn: 0, dirty: false, tries: 0 }
     }
-    state.filled.push(key)
+    if (key in state.projects && range === state.fillRange && !state.filled.includes(key)) state.filled.push(key)
   }
   await prune()
 }
