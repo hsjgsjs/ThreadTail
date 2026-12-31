@@ -1,5 +1,29 @@
 import assert from 'node:assert/strict'
 
+// A selection says which sources would help. It need not be a ranked list
+// or a requirement to send them all. Keep partial coverage, exact agreement
+// and unwanted disclosures separate. null means skipped, {} means silence.
+export function scoreChoices({ ids, details, cues = [] }, choices) {
+  if (choices == null) return null
+  const wanted = Object.keys(choices)
+  assert.ok(Object.values(choices).every(v => ['title', 'cue', 'summary', 'either'].includes(v)))
+  assert.equal(new Set(ids).size, ids.length, 'duplicate attachment')
+  assert.ok([...details, ...cues].every(id => ids.includes(id)), 'detail without source')
+  assert.ok(cues.every(id => !details.includes(id)), 'source with both a cue and a summary')
+  const form = id => details.includes(id) ? 'summary' : cues.includes(id) ? 'cue' : 'title'
+  const hits = ids.filter(id => wanted.includes(id))
+  const extra = ids.filter(id => !wanted.includes(id))
+  const missing = wanted.filter(id => !ids.includes(id))
+  const mismatch = hits.filter(id => choices[id] !== 'either' && choices[id] !== form(id))
+  const over = [...extra, ...mismatch].filter(id => form(id) === 'summary' ||
+    (form(id) === 'cue' && (extra.includes(id) || choices[id] === 'title')))
+  const quiet = !wanted.length
+  const exact = !missing.length && !extra.length
+  return { quiet, hits, extra, missing, mismatch, over,
+    cleanHit: hits.length > 0 && !extra.length, interrupted: quiet && ids.length > 0,
+    exact, complete: exact && !mismatch.length }
+}
+
 // Score only the evidence delivered to the model. Never infer use from a tool name
 // in the instructions, or credit a correct ID for a different source's summary.
 export function scoreTurn(turn, hint, notes, seen) {

@@ -56,6 +56,29 @@ export function localPlugin({
     throw Error('Review the native build against plugin/plugin.json')
   }
   config.settings.splice(index + 1, 0, setting)
+  const follow = config.settings.findIndex(s => s.key === 'followUp')
+  if (follow < 0) throw Error('Missing follow-up preference')
+  config.settings[follow].description = {
+    en: 'Automatic follow-ups normally send one new title and ID. Turn off for first-message suggestions only. [recall] still works.',
+    'zh-CN': '中途自动召回默认只附一条新标题和 ID。关闭后仍可用 [回忆] 主动查找。',
+  }
+  config.settings.splice(follow + 1, 0, {
+    key: 'followUpDetails', type: 'boolean', default: false,
+    showWhen: { key: 'followUp', is: true },
+    title: { en: 'Detailed follow-ups in enhanced mode', 'zh-CN': '增强模式下的追问详情' },
+    description: {
+      en: 'Allow up to two matching chats with summaries to be sent to the current model on later messages. Requires local enhancement and both summary settings, with “Only when words match” off. Respects the hint limit.',
+      'zh-CN': '允许在高置信追问时把最多两条旧会话的标题、ID 和摘要发给当前模型。需开启本地增强、生成摘要和使用已有摘要，受「最多附上」限制。启用「只在字面相关时附上」后不生效。',
+    },
+  })
+  config.settings.find(s => s.key === 'maxAttach').description = {
+    en: 'Limit for first messages and [recall]. Follow-ups allow one chat by default, up to two with detailed follow-ups.',
+    'zh-CN': '首句或 [回忆] 的上限。追问默认只附一条，开启追问详情后不超过两条。',
+  }
+  config.settings.find(s => s.key === 'attachSummary').description = {
+    en: 'Match and send summaries on first messages, [recall], and optionally on detailed follow-ups.',
+    'zh-CN': '允许用摘要匹配，并在首句、[回忆] 或已开启的追问详情中附给当前模型。',
+  }
   config.permissions.push('native')
   if (!config.events.includes('session.created')) config.events.push('session.created')
   config.native = {

@@ -182,6 +182,7 @@ if (values.quality) {
       const rows = await ask(mixed, true)
       for (const row of rows) row.top = leader(mixed.notes, scores.mixed[row.text].map(x => x / 1000))
       failed += printQuality(rows, true)
+      failed += await (await import('./eval/context-pairs.mjs')).checkContextPairs(replay, suites.find(s => s.name === 'dialogue'))
       console.log('\n冷开场 · 真实打分，模拟时钟')
       const { failures, lines } = await cold.checkColdChats(options => loadPlugin(folder, options), (q, docs) => engine.score({ q, docs }))
       engine.check()

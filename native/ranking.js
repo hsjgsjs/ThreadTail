@@ -442,8 +442,8 @@
           tone: 'info',
           title: zh ? '首次使用：选择本地召回模式' : 'First-time setup: Choose recall mode',
           text: zh
-            ? '可选启用内置 23 MB 中文语义模型，提升中文口语换说法与纯标题召回（如旧会话《登录接口限流》，直接问「接口老是被人刷怎么办」也能命中）。仅对中文首句生效。运行时约占 50 MB 内存，空闲自动退出。会在本机后台补算并保存笔记向量，不联网，关闭增强时清除。\n更在意零额外内存可选「原版极简模式」（不启动本地进程）。未选前默认关闭，随时可切换。'
-            : 'Optional 23 MB on-device Chinese semantic model improves Chinese paraphrase and title-only recall (~50 MB while active, exits on idle, no network access). Note vectors are computed in the background and stored locally until removed or switched off. Applies to Chinese first turns only; English still matches literally.\nPrefer zero extra RAM? Choose Classic mode (worker never starts). Off until chosen; switch anytime.',
+            ? '可选启用内置 23 MB 中文语义模型，提升中文口语换说法与纯标题召回（如旧会话《登录接口限流》，直接问「接口老是被人刷怎么办」也能命中）。默认只处理中文首句，追问详情需单独开启。运行时约占 50 MB 内存，空闲自动退出。会在本机后台补算并保存笔记向量，不联网，关闭增强时清除。\n更在意零额外内存可选「原版极简模式」（不启动本地进程）。未选前默认关闭，随时可切换。'
+            : 'Optional 23 MB on-device Chinese semantic model improves Chinese paraphrase and title-only recall (~50 MB while active, exits on idle, no network access). Note vectors are computed in the background and stored locally until removed or switched off. Chinese follow-ups require a separate opt-in. English still matches literally.\nPrefer zero extra RAM? Choose Classic mode (worker never starts). Off until chosen; switch anytime.',
           actions: [
             {
               id: 'localModeOn',
@@ -469,14 +469,14 @@
           : shown === 'cooling'
             ? zh ? '引擎刚才意外退出，暂用原版匹配，约 1 分钟后随新会话重试' : 'the engine ended unexpectedly, with classic matching until a new chat retries in about a minute'
             : shown === 'idle'
-              ? zh ? '引擎当前未运行，已勾选项目的新会话或后台补算会启动它' : 'the engine is idle and starts for a new chat or local indexing in a selected project'
+              ? zh ? '引擎当前未运行，已勾选项目的语义匹配或后台补算会启动它' : 'the engine is idle and starts for semantic matching or local indexing in a selected project'
               : ''
     const statusText = enabled
       ? waits
         ? zh ? `已选择本地语义增强，${waits}` : `Local semantic enhancement chosen; ${waits}`
         : zh
-          ? '已开启本地语义增强（仅中文首句，运行约 50 MB，空闲退出，笔记向量保存在本机）'
-          : 'Local semantic enhancement on (Chinese first turns only, ~50 MB while active, note vectors saved locally)'
+          ? '已开启本地语义增强（仅中文，运行约 50 MB，空闲退出，笔记向量保存在本机）'
+          : 'Local semantic enhancement on (Chinese only, ~50 MB while active, note vectors saved locally)'
       : zh
         ? '原版极简模式（0 额外内存，不启动本地模型进程）'
         : 'Classic lightweight mode (0 extra RAM, worker never starts)'
@@ -880,6 +880,69 @@
   // Only an eligible question whose model was unavailable needs the stricter fallback.
   // `literal` has the ids the classic pass found by a technical name or by two separate points.
   refineLocal = async (query, rawInput, notes, chosen, weak, literal, max, started, live, state) => {
+    const result = await scoreLocal(query, rawInput, notes, started, live, state, false)
+    if (result.kind !== 'rated') return result
+    const { pool, scores, isLong, qText } = result
+    return { kind: 'scored', ...decide(pool, scores, chosen, weak, literal, max, isLong, qText, started) }
+  }
+
+  // On a trade-off question a single topical phrase may be all we get.
+  // The same distinctive phrase must appear in the title AND the current
+  // summary. Overlapping word pairs still only justify a title, never details.
+  function tradeoffTopic(text, n, kept) {
+    if (text.length > 60 || !/优化|改进|加速|提升|缩短|降低/.test(text) ||
+        !/代价|成本|收益|取舍|副作用|划算|值得/.test(text)) return false
+    return [...text.matchAll(/(?=([\u3400-\u9fff]{3}))/g)].some(([, phrase]) =>
+      kept.includes(phrase.slice(0, 2)) && kept.includes(phrase.slice(1)) &&
+      n.title.includes(phrase) && n.summary.includes(phrase) && tellingChars(phrase).size >= 2)
+  }
+
+  // Compare a short list of fresh, independently anchored notes.
+  refineFollow = async (text, notes, first, max, started, live, state, tentative) => {
+    if (!notes.some(n => n.id === first) || !await isLocalEnabled(state) || !live()) return []
+    const clean = hide(text).trim()
+    if (clean !== proseOf(clean).trim() || skipAutomatic(clean)) return []
+    const wanted = terms(clean)
+    const proofFor = proofOf(clean, dissect(clean), new Map())
+    const multiple = !tentative && max > 1 && /以及|还有|分别|各自|和|与|、|两[个条次]/.test(clean)
+    const candidates = []
+    for (const n of notes) {
+      if (!multiple && n.id !== first) continue
+      if (Date.now() - started > LATEST_SEND_MS) return []
+      const shown = visibleText(n)
+      const title = new Set(terms(n.title)), summary = new Set(terms(n.summary))
+      const proof = proofFor(n.title, shown)
+      const hits = shared(shown, wanted, new Set([...title, ...summary]), () => true, new Map(), proof)
+      const kept = [...hits.kept].filter(t => !VAGUE.has(t) && !ASPECTS.has(t) && !CIRCUMSTANCES.has(t) && !/^\d/.test(t))
+      if (kept.length < 2 || !kept.some(t => title.has(t)) || !kept.some(t => summary.has(t))) continue
+      if (tentative ? !tradeoffTopic(clean, n, kept) : hits.count < 2) continue
+      if (contradicts(clean, n)) continue
+      candidates.push({ n, kept })
+    }
+    const primary = candidates.find(c => c.n.id === first)
+    if (!primary || candidates.length > 6) return []
+    const leave = localVectors.foreground()
+    try {
+      const result = await scoreLocal(clean, clean, candidates.map(c => c.n), started, live, state, true)
+      if (result.kind !== 'rated' || !live() || result.pool.length !== candidates.length) return []
+      const scores = new Map(result.pool.map((n, i) => [n.id, result.scores[i]]))
+      const score = c => scores.get(c.n.id)
+      if (tentative) return score(primary) >= 0.55 && !conflicts(clean, primary.n) ? [primary.n] : []
+      if (score(primary) < 0.60) return []
+      const second = candidates.filter(c => c !== primary && !same(primary.n.title, c.n.title) &&
+        score(c) >= 0.60 && c.kept.some(t => !primary.kept.includes(t)) &&
+        primary.kept.some(t => !c.kept.includes(t))).sort((a, b) => score(b) - score(a))[0]
+      const matches = second ? [primary.n, second.n] : [primary.n]
+      // Don't pass a version or product contradiction, even when two titles
+      // together (rather than one by itself) are needed to cover the names.
+      if (conflicts(clean, { title: matches.map(n => n.title).join(' '), summary: matches.map(n => n.summary).join(' ') })) return []
+      return matches
+    } finally {
+      leave()
+    }
+  }
+
+  async function scoreLocal(query, rawInput, notes, started, live, state, follow) {
     if (!notes.length || trouble === 'unsupported') return classic
 
     // Always redact BEFORE truncation and focus() so secrets spanning boundaries never leak.
@@ -888,8 +951,11 @@
     const spoken = rawClean.length > 100 ? focus(rawClean) : rawClean
     // Only what is scored gets shorter, after redaction. `rawInput` and `rawClean` stay whole, so whoever
     // compares `qText` with them sees that something was left out, and gives no summary on part of a question.
-    const focused = comparedPart(spoken)
+    // Keep a short request for updates intact so that a score for just
+    // the subject is never taken as a vote for the entire request.
+    const focused = follow || updateSubject(spoken) ? spoken : comparedPart(spoken)
     const qText = safeUtf8(cut(focused, QUERY_CHARS), MAX_UTF8_BYTES)
+    if (follow && normalized(qText) !== normalized(rawInput)) return classic
     if (!qText || !tellsEnough(qText) || /[a-z0-9_]{60}/i.test(qText)) return classic
 
     let enabled = false
@@ -930,7 +996,11 @@
     if (Date.now() > until) return fallback('timeout')
     let scores
     if (model) {
-      scores = await embed(state, pool.map((n, i) => vectorInput(n, sources[i], docTexts[i])), qText, started)
+      const rows = pool.map((n, i) => vectorInput(n, sources[i], docTexts[i]))
+      // A title+summary comparison must not evict a cached first-turn
+      // vector that also includes keywords.
+      if (follow) for (const row of rows) row.reusable = false
+      scores = await embed(state, rows, qText, started)
     } else {
       for (const [i, text] of docTexts.entries()) {
         held.set(text, { note: sources[i], said: saying(sources[i]) })
@@ -944,7 +1014,7 @@
 
     const rawHan = (rawClean.match(/[\u3400-\u9fff]/g) ?? []).length
     const isLong = rawClean.length >= 42 && rawHan >= 22
-    return { kind: 'scored', ...decide(pool, scores, chosen, weak, literal, max, isLong, qText, started) }
+    return { kind: 'rated', pool, scores, isLong, qText }
   }
 
   // Which weak match may also give its summary. A model puts another task on the same subject as high as
@@ -989,6 +1059,13 @@
     return true
   }
 
+  /** A complete update request, without a second task or a pasted quotation.
+   * @param {string} text */
+  function updateSubject(text) {
+    const topic = /^([\u3400-\u9fff]{3,16}?)(?:最近|目前)?有(?:什么|哪些|没有)(?:新(?:的)?)?(?:研究)?(?:进展|进度)[吗呢了？?。]*$/.exec(text)?.[1]
+    return topic && tellingChars(topic).size >= 2 ? topic : ''
+  }
+
   /**
    * Whether the best scored note is so clearly meant that its summary may go along with its title.
    * @param {{ n: Note, bi: number }[]} ranked @param {number} med @param {Note[]} pool @param {Note[]} chosen
@@ -1003,7 +1080,18 @@
     if (chosen.length && !own) return false
     const lead = score - ranked[1].bi
     const rise = score - med
-    if (score < 0.6 || lead < 0.12 || rise < 0.22 || conflicts(question, top)) return false
+    if (conflicts(question, top)) return false
+    // A short request for news names the subject but no second task. Require
+    // that exact subject in both visible fields, and nowhere else in the pool.
+    const topic = updateSubject(question)
+    const prominent = score >= 0.6 && rise >= 0.22
+    const clearTopic = (prominent && lead >= 0.06) || (lead >= 0.12 && score >= 0.55 && rise >= 0.16)
+    if (topic && own?.summary && clearTopic &&
+        top.title.includes(topic) && top.summary.includes(topic) &&
+        !pool.some(n => n.id !== top.id && visibleText(n).includes(topic))) {
+      return tableAgrees(question, top, pool, started)
+    }
+    if (!prominent || lead < 0.12) return false
     const { phrase, names, inTitle, inSummary } = sharedPoints(question, top, pool)
     const sure = lead >= 0.15 && rise >= 0.25
     // One shared character, word or name is never enough. Two points of the summary count by themselves only
@@ -1043,7 +1131,9 @@
     const unlike = (n) => pool.length >= 4 && bi(n) - med < 0.045 && bi(n) < 0.58
 
     if (candidates.length && !weak) {
-      const close = candidates.filter((n) => !unlike(n))
+      // A multi-topic question compresses scores toward the median; keep a literal match
+      // that still ranks top-2 right next to #1.
+      const close = candidates.filter((n) => !unlike(n) || (bi(n) >= at(1) && s1 - bi(n) <= 0.03 && bi(n) >= 0.52))
       // Every literal match looks unrelated: keep the pointers, without a claim or a summary.
       if (!close.length) return { chosen: candidates, weak: true }
       const lead = Math.max(...close.map(bi))
@@ -1055,6 +1145,17 @@
       const vouched = top.bi >= SURE_SCORE && top.bi - at(1) >= 0.15
       const kept = close.map((n) => doubted(n) ? { ...n, summary: '', faint: true }
         : vouched && n.id === top.n.id ? { ...n, engine: { read: question, alone: false } } : n)
+      // When literal matching found only one chat on a two-part question, allow a clear
+      // top-2 semantic outlier that beats #3 cleanly into the open second slot.
+      if (kept.length === 1 && max >= 2 && pool.length >= 4 && !isLong) {
+        const companion = ranked.slice(0, 2).find((r) =>
+          r.n.id !== kept[0].id && !same(r.n.title, kept[0].title) && !contradicts(question, r.n) &&
+          r.bi >= 0.65 && r.bi - med >= 0.16 && r.bi - at(2) >= 0.08 && bi(kept[0]) - r.bi <= 0.10)
+        if (companion) {
+          const allowDetail = companion.bi >= 0.72 && companion.bi - at(2) >= 0.15 && !conflicts(question, companion.n)
+          kept.push(allowDetail ? companion.n : { ...companion.n, summary: '', faint: true })
+        }
+      }
       if (kept.length === 2) {
         // Check original note summary presence before hideDetail stripped summary on `chosen`.
         const [bare, full] = kept.map((n) => !!byId.get(n.id)?.n.summary)
@@ -1076,27 +1177,49 @@
       return { chosen: rows, weak: false }
     }
 
-    // Names and doubly backed matches do not need the model's consent, only its order.
+    // When all the evidence comes from generated or temporary words, require
+    // support from the ranking. Don't replace rejected pointers
+    // with a new guess. Keep ties at third place and small pools intact.
     const backed = candidates.filter((n) => literal.has(n.id))
     if (backed.length) {
-      const near = backed.filter((n) => !unlike(n))
+      const supported = backed.filter(n => !n.keywordsOnly || bi(n) >= at(2))
+      if (!supported.length) return { chosen: [], weak: true }
+      const near = supported.filter((n) => !unlike(n))
+      // Two names in a failure report can be a product and its platform.
+      // Two unrelated pointers (one for each name) don't explain the
+      // incident when neither beats a typical note or mentions both.
+      if (!near.length && /报错|出错|打不开|失败|崩溃|闪退|异常/.test(question) &&
+          supported.every(n => n.soleName && bi(n) <= med + 0.01)) {
+        const names = [...new Set(supported.map(n => n.soleName))]
+        if (names.length > 1 && supported.every(n =>
+          !names.some(name => name !== n.soleName && containsName(visibleText(n), name)))) {
+          return { chosen: [], weak: true }
+        }
+      }
       // A Chinese-only model barely reads Latin product/branch names. When a question names two
       // separate entities (e.g. "gta6" and "arc"), do not let `unlike` drop the only candidate
       // covering an asked name that `near` does not mention at all.
-      if (near.length && near.length < backed.length) {
+      if (near.length && near.length < supported.length) {
         const askedNames = products(normalized(question)).filter((t) => !COMMON_NAMES.has(t))
         if (askedNames.length >= 2) {
           /** @param {Note} n */
           const body = (n) => [n.title, n.summary, n.words].filter(Boolean).join('\n')
           const missing = askedNames.filter((name) => !near.some((n) => containsName(body(n), name)))
           if (missing.length) {
-            for (const n of backed) {
+            for (const n of supported) {
               if (!near.includes(n) && missing.some((name) => containsName(body(n), name))) near.push(n)
             }
           }
         }
       }
-      return pointers((near.length ? near : backed).sort((a, b) => bi(b) - bi(a)))
+      const ordered = (near.length ? near : supported).sort((a, b) => bi(b) - bi(a))
+      // When no candidate stands out from the pool, a second, below-median
+      // pointer based on the very same name adds no evidence.
+      const first = ordered[0]
+      if (!near.length && first.soleName && bi(first) >= med) {
+        return pointers(ordered.filter(n => n.soleName !== first.soleName || bi(n) >= med || bi(first) - bi(n) < 0.045))
+      }
+      return pointers(ordered)
     }
 
     if (pool.length === 1) {

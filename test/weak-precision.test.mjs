@@ -73,6 +73,102 @@ async function ask(notes, text, { engine = null, settings = {}, later = false } 
 }
 const idsOf = async (...args) => (await ask(...args)).ids
 
+test('a pointer backed only by hidden words needs a top-three score, including ties', async () => {
+  const hidden = note('extra', '行李寄存管理', '柜门改用电子锁。', { words: '怎么查看件数, 储物柜占用' })
+  const query = '有没有软件可以查看显存占用'
+  const engine = score => judge((_, d) => d.startsWith(hidden.title) ? score
+    : works.slice(0, 3).some(n => d.startsWith(n.title)) ? 0.6 : 0.4)
+  const notes = [hidden, ...works]
+  assert.deepEqual(await idsOf(notes, query), ['extra'])
+  assert.deepEqual(await idsOf(notes, query, { engine: engine(0.6) }), ['extra'])
+  assert.deepEqual(await idsOf(notes, query, { engine: engine(0.55) }), [])
+  // The same words, now with evidence in a visible field.
+  const visible = [{ ...hidden, summary: '可在前台查看件数。' }, ...works]
+  assert.deepEqual(await idsOf(visible, query, { engine: engine(0.55) }), ['extra'])
+})
+
+test('two weak guesses repeating one name need not both be sent', async () => {
+  const notes = [note('one', 'Orca 图标设计'), note('two', 'Orca 配色调整'), ...works]
+  const engine = judge((_, d) => d.includes('图标') ? 0.52 : d.includes('配色') ? 0.43 : 0.5)
+  const query = 'Orca 和 Falcon 版更新了吗'
+  assert.deepEqual(await idsOf(notes, query, { engine }), ['one'])
+  const tied = judge((_, d) => d.includes('图标') ? 0.51 : d.includes('配色') ? 0.49 : 0.5)
+  assert.deepEqual((await idsOf(notes, query, { engine: tied })).sort(), ['one', 'two'])
+  const split = [note('one', 'Orca 图标设计'), note('two', 'Falcon 配色调整'), ...works]
+  assert.deepEqual((await idsOf(split, query, { engine })).sort(), ['one', 'two'])
+})
+
+test('two independent product names alone do not diagnose a new incident', async () => {
+  const notes = [note('one', 'Orca 插画工作坊'), note('two', 'Falcon 定价计划'), ...works]
+  const engine = judge(() => 0.5)
+  const query = 'Orca 的 Falcon 订阅页打开就报错，有人碰到过吗'
+  assert.deepEqual(await idsOf(notes, query, { engine }), [])
+  // Keep both independent names on a plain update request.
+  assert.deepEqual((await idsOf(notes, 'Orca 和 Falcon 版更新了吗', { engine })).sort(), ['one', 'two'])
+  const exact = note('both', 'Orca 的 Falcon 订阅页报错', '排查了订阅页的服务端日志。')
+  assert.deepEqual(await idsOf([exact, ...notes], query, { engine }), ['both'])
+})
+
+test('a chart with invented values is independent, a request to reuse old work is not', async () => {
+  const notes = [note('rate', '门店订座比例', '门店订座比例使用有效订单计算。'), ...works.slice(2)]
+  for (const engine of [null, drawn]) {
+    assert.deepEqual(await idsOf(notes, '做一张门店订座比例的图，先填假数据', { engine }), [])
+    assert.deepEqual(await idsOf(notes, '随便造一份门店订座比例的模拟产量数据，跟以前的没关系', { engine }), [])
+    assert.deepEqual(await idsOf(notes, '做一张门店订座比例的图，先用假数据，不要参考实测结果', { engine }), [])
+    assert.deepEqual(await idsOf(notes, '按上次的门店订座比例做一张图，先填假数据', { engine }), ['rate'])
+  }
+})
+
+test('same-version lookups keep full summaries intact without dropping conclusions', async () => {
+  const lab = note('lab', 'Orca 3.5 跑分', '试了新固件，实验室满载功耗偏高，换隔热棉后降到 38 瓦。')
+  const field = note('field', 'Orca 3.5 功耗测试', '升级到新固件后，现场满载功耗略有降低，复测通过。')
+  const notes = [lab, field, ...works]
+  const engine = judge((_, d) => d.startsWith('Orca') ? 0.77 : 0.4)
+  const lookup = '查一下 Orca 3.5 的满载功耗'
+  const { ids, hint } = await ask(notes, lookup, { engine })
+  assert.deepEqual(ids.sort(), ['field', 'lab'])
+  assert.ok(hint.includes('38 瓦') && hint.includes('复测通过'))
+  assert.doesNotMatch(hint, /摘要提及：/)
+  const off = await ask(notes, lookup, { engine, settings: { attachSummary: false } })
+  assert.doesNotMatch(off.hint, /38 瓦|复测通过/)
+})
+
+test('self-contained calculations, placeholders and explicit independence stay quiet while history-dependent ones still recall', async () => {
+  const notes = [
+    note('seat', '座位图模拟订票', '按300座生成模拟订票，退票概率3%。'),
+    note('toast', '吐司面团含水量下调到68%', '新面粉吸水弱，72%会塌腰，含水量改成68%。'),
+    ...works.slice(2),
+  ]
+  for (const engine of [null, drawn]) {
+    assert.deepEqual(await idsOf(notes, '300 个座位卖出 213 张票，上座率是多少？', { engine }), [])
+    assert.deepEqual(await idsOf(notes, '含水量 68% 的面团，500 克面粉要加多少克水？', { engine }), [])
+    assert.deepEqual(await idsOf(notes, '操作卡里的吐司含水量先留空，等我自己填', { engine, later: true }), [])
+    assert.deepEqual(await idsOf(notes, '卖了 213 张票，按上次的座位数算上座率是多少？', { engine }), ['seat'])
+    assert.deepEqual(await idsOf(notes, '吐司现在用的含水量是多少？我要写进操作卡', { engine }), ['toast'])
+  }
+})
+
+test('numbered units and version contradictions drop the conflicting rival when a matching chat exists', async () => {
+  const m3 = note('m3', '3号机杯盖飞边排查', '3号机杯盖飞边由锁模力不足引起，提高锁模力后消除。')
+  const m5 = note('m5', '5号机餐盒飞边排查', '5号机餐盒飞边是排气槽积碳导致，清理后恢复。')
+  const p2 = note('p2', '净化器P2滤芯寿命测试', 'P2滤芯用了1800小时。')
+  const p3 = note('p3', '净化器P3滤芯寿命测试', 'P3滤芯用了2600小时。')
+  const notes = [m3, m5, p2, p3, ...works.slice(4)]
+  const engine = judge((q, d) =>
+    (q.includes('5号机') && d.includes('5号机')) || (q.includes('P3') && d.includes('P3')) ? 0.78
+      : d.includes('飞边') || d.includes('滤芯') ? 0.68 : 0.4)
+  const unit = await ask(notes, '5号机餐盒的飞边最后是怎么压下去的？', { engine })
+  assert.deepEqual(unit.ids, ['m5'])
+  assert.ok(unit.hint.includes('排气槽积碳') && !unit.hint.includes('锁模力'))
+  const ver = await ask(notes, 'P3 的滤芯能撑多少小时？', { engine })
+  assert.deepEqual(ver.ids, ['p3'])
+  assert.ok(ver.hint.includes('2600小时') && !ver.hint.includes('1800小时'))
+  // Comparing both still keeps both with summaries.
+  const both = await ask(notes, 'P2 和 P3 滤芯寿命差多少，做个对比', { engine: judge((_, d) => d.includes('滤芯') ? 0.78 : 0.4) })
+  assert.deepEqual(both.ids.sort(), ['p2', 'p3'])
+  assert.ok(both.hint.includes('1800小时') && both.hint.includes('2600小时'))
+})
+
 test('failed enhancement withholds a character-only guess, not a literal match or a classic-only answer', async () => {
   const notes = corpus('words'), text = '种的菜只长叶子'
   const check = (engine, localModel = 'on') => ask(notes, text, { engine, settings: { localModel, keepDays: 30, keepCount: 100 } })

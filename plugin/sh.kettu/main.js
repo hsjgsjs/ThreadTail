@@ -58,6 +58,8 @@ const RARE = 0.1
  * @property {string} summary
  * @property {string} [words] Other ways to ask about it, used for local matching only.
  * @property {boolean} [transientWords] Live candidate only. Never persist vectors derived from local cues.
+ * @property {boolean} [keywordsOnly] Live match only. No counted evidence in the title or allowed summary.
+ * @property {string} [soleName] Live match only. A single name is all the question and note share.
  * @property {string} [agent] Live source agent from Kettu metadata; never persisted.
  * @property {number} at When it last did something.
  * @property {number} turn The last turn the summary covers.
@@ -99,6 +101,8 @@ const localCues = new Map()
 /** Optional native semantic hooks supplied only when native/ranking.js is bundled.
  * @type {null | ((query: string, rawInput: string, notes: Note[], chosen: Note[], weak: boolean, literal: Set<string>, max: number, started: number, live: () => boolean, state: State) => Promise<Refinement>)} */
 let refineLocal = null
+/** @type {null | ((text: string, notes: Note[], first: string, max: number, started: number, live: () => boolean, state: State, tentative: boolean) => Promise<Note[]>)} */
+let refineFollow = null
 /** @type {null | ((state: State, zh: boolean) => Promise<import('../../vendor/plugin-api/index.d.ts').PageBlock[]>)} */
 let localModeBlocks = null
 /** @type {null | ((action: string, state: State, zh: boolean) => Promise<import('../../vendor/plugin-api/index.d.ts').ViewActionResult | null>)} */
@@ -897,6 +901,12 @@ function related(text, notes, filterVague, casual, follow = false, question = nu
       if (firmOnly && telling && !elsewhere && count >= bar && !onlyCircumstances([...kept])) corroborated.add(note)
       // A name says more than a stray pair of characters, however rare that is.
       const named = maybe && !!question && [...kept].some(word => /^[a-z]/.test(word))
+      // These are per-request copies from available(), not stored notes. Keep the
+      // provenance of a weak pointer for the engine, even if we hide its summary.
+      if (casual && !follow) {
+        if (strong && !seen.count) note.keywordsOnly = true
+        if (named && kept.size === 1) note.soleName = [...kept][0]
+      }
       return { note, strong, firm, maybe, score, hideDetail, named }
     })
     .sort((a, b) => Number(b.named) - Number(a.named) || b.score - a.score || b.note.at - a.note.at)
@@ -1363,6 +1373,7 @@ const TEMPORARY = /^\s*(?:\[临时\]|【临时】|\[no-memory\])/i
 const DECLINE_ZH = /(?:不要|不用|不再|别|无需|不)(?:再)?(?:回忆|参考|使用|读取|引用|结合|接着|继续|调用|考虑|沿用|回顾|用)\s*(?:(?:任何|所有|我的|我们的|已有的?|任何的?)\s*)?(?:(?:之前|以前|上次|上回|上一?个|上一次|刚才|旧|过去|其他|先前|历史|最近)的?[^，。！？,!?;\n]{0,22}?(?:会话|对话|聊天|消息|上下文|记忆|话题|谈话)|对话|聊天|记忆|话题|谈话|会话历史|历史(?:记录|消息|上下文)?(?!版本|数据)|(?:会话|上下文)(?=$|[\s，。！？,!?；;]))/
 const DECLINE_TOPIC = /(?:不要|不用|不再|别|无需|不)(?:再)?(?:回忆|参考|引用|接着|继续)(?:之前|以前|上次|上回|上一|过去)|^(?:不要|别|不用|无需)回忆(?:了|吧)?(?:$|[，。！？,!?])/
 const PAUSE = /(?:不要|不用|不再|别|无需|不)(?:再)?(?:回忆|参考|引用|接着|继续)刚才|^(?:不要|别|不用|无需)(?:参考|继续|接着)(?:了|吧)?(?:$|[，。！？,!?])/
+const INDEPENDENT_TURN = /(?:跟|和|与)(?:之前|以前|上次|上回|过去|旧|原有|现有)的?[^，,。！？!?\n]{0,8}(?:没关系|没有关系|无关)|(?:不要|不用|不再|别|无需|不|勿)(?:再)?(?:参考|沿用|复用|照搬|依赖|套用)(?:之前|以前|上次|上回|过去|旧|原有|现有|历史|实测)/
 const DECLINE_EN = /\b(?:do not|don['’]t|never)\s+(?:use|reference|recall|resume|continue|read|consult|access|refer to)\s+(?:(?:anything|context|information)\s+from\s+)?(?:(?:any|the|all|of)\s+)*(?:(?:previous|prior|earlier|past|old|last|other|recent|saved|my|our|your|chat|conversation)\s+(?:[\w.+-]+\s+){0,4}(?:sessions?|chats?|conversations?|context|threads?|messages?|discussions?|history|memories|memory)|chats?|conversations?|memories|(?:memory|history)(?=\s*(?:$|[.!?,;，。！？](?!\w)|(?:from|for|in)\s+(?:this|my|our|previous|other)\b)))\b/i
 
 /** Ignore fenced code blocks and quoted lines so pasted logs or examples stay out of checks.
@@ -1487,6 +1498,7 @@ function declines(text, later) {
   const head = prose.trimStart().replace(/^(?:\[回忆\]|【回忆】|\[recall\])/i, '').trimStart()
   const ranges = head.length <= QUERY_CHARS + 200 ? [head] : [head.slice(0, QUERY_CHARS), head.slice(-200)]
   if (ranges.some(s => DECLINE_ZH.test(s) || DECLINE_TOPIC.test(s.trim()) || DECLINE_EN.test(s))) return 'chat'
+  if (ranges.some(s => INDEPENDENT_TURN.test(s))) return 'message'
   // A pause or a reference to the last error may only concern the current task.
   if (ranges.some(s => PAUSE.test(s.trim()))) return later ? 'message' : 'chat'
   return null
@@ -1504,17 +1516,56 @@ async function exclude(state, id) {
 // should stay quiet unless the user asks for history or describes a project incident.
 const TOPIC_SWITCH = /(?:^|[，,。！？!?\s])(?:换个话题|换一个话题|另起一个话题|聊点别的|不聊这个了)(?:$|[，,。！？!?\s])/
 const SEPARATE_WORK = /(?:开个新方向|另开一个新|从零(?:开始)?(?:设计|搭|做|写|构思)一个新|假设没有现有系统|给(?:另一个|另一家|另外一家|别家|一家新)(?!(?:接口|页面|模块|组件|函数|方法|字段|参数|按钮|列表|表|库))[^，,。！？!?\s]{1,8}|教学动画|课堂(?:例子|案例|练习|投票器)|入门教程|初学者教程)/
-const SOFT_SEPARATE = /换个思路/
+const SOFT_SEPARATE = /换个思路|(?:^|[，,。！？!?\s])(?:从零开始|从头开始|从头写)(?:$|[，,。！？!?\s])/
 const PROJECT_CUE = /我们|咱们|我(?:们)?的|线上|我们后台|咱们后台|从后台|后台导出|后台服务|刚才|之前|上次|上回|又|还(?:是|没|在)|报错|出错|失败|崩溃|乱码|丢行|变慢|很慢|卡死|卡顿|打不开|连不上|收不到|卖超|变红|掉线|失效|被刷|死锁|超时|漏洞|上线|改回去|跳错|没生效|全表扫描|没翻完|退回|偏色|空白页/
-const GENERAL_ASK = /(?:^|[，,。！？!?\s])(?:请)?(?:解释一下|介绍一下|科普一下|通俗(?:讲|解释)|想了解一下|从原理上说|什么是|写一个(?:匹配|验证|校验)[^，,。！？!?\n]{1,20}的正则|把这(?:段|句)[^，,。！？!?\n]{0,6}翻译成)|(?:(?:一般)?是做什么的|是什么原理|有什么(?:区别|不同|差别)|区别是什么|是什么规则|(?:怎么|如何)转义|一般(?:记录|包含|有)哪些(?:字段|类型|方法|参数)|教程里怎么(?:解释|说|写))/i
+const GENERAL_ASK = /(?:^|[，,。！？!?\s])(?:请)?(?:解释一下|介绍一下|科普一下|通俗(?:讲|解释)|想了解一下|从原理上说|什么是|写一个(?:匹配|验证|校验)[^，,。！？!?\n]{1,20}的正则|把这(?:段|句)[^，,。！？!?\n]{0,6}翻译成|写一(?:条|句|段)(?:给[^，,。！？!?\n]{1,12}的)?(?:提示语|标语|文案|祝词)[：:])|(?:(?:一般)?是做什么的|是什么原理|有什么(?:区别|不同|差别)|区别是什么|是什么规则|(?:怎么|如何)转义|一般(?:记录|包含|有)哪些(?:字段|类型|方法|参数)|教程里怎么(?:解释|说|写)|为什么(?:大多|一般|通常|普遍)|法定(?:放几天假|节假日|假期)|一天睡多少小时|(?:多少|几)[^，,。！？!?\n]{1,6}算正常)/i
+const PLACEHOLDER_ASK = /(?:(?:先|暂|暂时)留空|等我自己填|(?:别|不要|不用|先不)(?:放|填|写|带)具体(?:数字|数值|数据|参数))/
+const MATH_ASK = /(?:相对)?(?:降幅|涨幅|增长率|减少率|百分比|百分之几|上座率|占比)|(?:是多少|是几|差几|要加多少|需要多少|(?:一共|总共|合计)[\u3400-\u9fff]{0,2}(?:多少|几))[\u3400-\u9fff]{0,4}[？?]?$|换算成?|只要算式|打[一二三四五六七八九十\d.]+折/
+const DATE_SPAN_ASK = /\d+\s*月\s*\d+\s*[日号]\s*(?:到|至|~|-)\s*\d+\s*月\s*\d+\s*[日号][^，,。！？!?\n]{0,8}(?:隔了?|差|有|共)几[天周个月]/
+const LIVE_OR_SYMPTOM = /实测|核定|现状|目前|现在|漏|缺|错|慢|卡|少了|少打|少印|少收|多出|对不上|不符|异常|崩|超时|丢/
 const HOWTO_ASK = /(?:怎么|如何)(?:设置|配置|转义|处理|使用|写)|是什么规则|哪些字段/
+
+/** Pure arithmetic, date-span or unit conversion whose inputs are already supplied in the question.
+ * @param {string} prose */
+function standaloneCalculation(prose) {
+  if (prose.length > 100 || PROJECT_CUE.test(prose) || HISTORY.test(prose) || LIVE_OR_SYMPTOM.test(prose)) return false
+  if (DATE_SPAN_ASK.test(prose)) return true
+  if (!MATH_ASK.test(prose)) return false
+  const stripped = prose
+    .replace(/\b\d{4}-\d{1,2}-\d{1,2}\b/g, ' ')
+    .replace(/\d+\s*月(?:\s*\d+\s*[日号]?|\s*[上中下]旬)/g, ' ')
+    .replace(/[a-z][a-z+#]*\s*v?\d+(?:\.\d+)*/gi, ' ')
+    .replace(/\bv\d+(?:\.\d+)*/gi, ' ')
+    .replace(/(?<![\d.])\d+\s*号[机楼线店仓库炉棚厅车柜区室座馆站组队班]/g, ' ')
+  const digits = stripped.match(/\d+(?:\.\d+)?/g) ?? []
+  const multipliers = stripped.match(/打[一二三四五六七八九十]+折|对折|一半|两倍|三倍|翻倍/g) ?? []
+  return digits.length + multipliers.length >= 2
+}
+
+/** Whether a message explicitly asks to leave a value blank or placeholder rather than fill history.
+ * @param {string} text */
+function placeholderAsk(text) {
+  const prose = proseOf(text)
+  return PLACEHOLDER_ASK.test(prose) && !HISTORY.test(prose) &&
+    !/(?:按|用|参考)(?:我们|之前|上次|最近)/.test(prose)
+}
 
 /** @param {string} text */
 function skipAutomatic(text) {
   const prose = proseOf(text)
-  if (SEPARATE_WORK.test(prose)) return true
+  if (SEPARATE_WORK.test(prose) || placeholderAsk(prose) || standaloneCalculation(prose) || sampleTask(prose)) return true
   if ((TOPIC_SWITCH.test(prose) || GENERAL_ASK.test(prose) || SOFT_SEPARATE.test(prose)) && !PROJECT_CUE.test(prose)) return true
   return false
+}
+
+/** A mock-up can repeat a title just as an example. Explicit reuse is different; negated reuse stays silent.
+ * @param {string} text */
+function sampleTask(text) {
+  const prose = proseOf(text)
+  const hasMock = /(?:做|写|画|生成|造|设计|搭建)[^，,。！？!?\n]{0,24}(?:模拟|示例|假|虚构|占位|mock)[\u3400-\u9fff a-z0-9_-]{0,8}数据|(?:用|填|放|造)(?:点|一些|一组|一批|一份)?(?:模拟|示例|假|虚构|占位|mock)[\u3400-\u9fff a-z0-9_-]{0,8}数据/i.test(prose)
+  if (!hasMock || PROJECT_CUE.test(prose) || HISTORY.test(prose)) return false
+  const withoutNegated = prose.replace(/(?:不要|不用|不再|别|无需|不|勿)(?:再)?(?:沿用|复用|参考|基于|照搬)/g, ' ')
+  return !/(?:沿用|复用|参考|基于|原来|现有|接着)/.test(withoutNegated)
 }
 
 const QUOTED = /「([^」\n]+)」|“([^”\n]+)”|"([^"\n]+)"/
@@ -1597,9 +1648,13 @@ function progressTitles(topic, recent) {
 function continuation(input, browse, now) {
   if (input.length > 180 && !QUOTED.test(input)) return null
   const q = normalized(input).replace(/[。!?,.\s]+$/, '').replace(POLITE, '')
-  const quoted = QUOTED.exec(q)
-  const time = q.replace(QUOTED, '').match(WHEN)?.[0]
-  const rest = (time ? q.replace(time, '') : q).replace(/['’]s\b/g, '').replace(/\s+/g, ' ').trim()
+  // In "上次说的 X，和今天的 Y 有关系吗" the date belongs to
+  // the new incident. Search for X, not a chat about Y from today.
+  const comparison = /^(?:上次|上回|之前|刚才)[^,。!?;]+(?=,\s*(?:这|那)?(?:跟|和|与)今天[^,。!?;]*(?:有关系|有关|一样|不同|区别|相关))/.exec(q)
+  const reference = comparison?.[0] ?? q
+  const quoted = QUOTED.exec(reference)
+  const time = reference.replace(QUOTED, '').match(WHEN)?.[0]
+  const rest = (time ? reference.replace(time, '') : reference).replace(/['’]s\b/g, '').replace(/\s+/g, ' ').trim()
   const next = NEXT_STEP.test(q) || PREVIOUS_CHOICE.test(q)
   if (!next && !ACTION.test(q) && !HISTORY.test(q) && !(time && TIME_CUE.test(rest)) && !(browse && (time || quoted))) return null
   const range = time ? dayRange(time, now) : null
@@ -1823,8 +1878,21 @@ function editions(text) {
   return found
 }
 
+/** Numbered designations such as "3号机/5号机" or "A区/B区" identify distinct units. */
+const NUMBERED_ZH = /(?<![\d.月-])(\d+)\s*号([机楼线店仓库炉棚厅车柜区室座馆站组队班])/g
+const NUMBERED_EN = /(?<![a-z0-9])([a-z])\s*([区栋楼座厅馆线组班])(?![a-z0-9])/g
+
+/** @param {string} text Normalized. @returns {Map<string, string[]>} */
+function numberedEntities(text) {
+  /** @type {Map<string, string[]>} */
+  const found = new Map()
+  for (const [, id, unit] of text.matchAll(NUMBERED_ZH)) found.set('号' + unit, [...(found.get('号' + unit) ?? []), id])
+  for (const [, id, unit] of text.matchAll(NUMBERED_EN)) found.set('_' + unit, [...(found.get('_' + unit) ?? []), id])
+  return found
+}
+
 /** Whether a question is plainly about something else than what is visible of the note: the other direction,
- * version, platform or product. What a question merely adds is no contradiction.
+ * version, numbered unit, platform or product. What a question merely adds is no contradiction.
  * @param {string} text @param {{ title: string, summary: string }} note */
 function contradicts(text, note) {
   // "不是导出，是导入" is about importing.
@@ -1847,6 +1915,11 @@ function contradicts(text, note) {
   for (const [name, asked] of editions(question)) {
     const others = theirs.get(name)
     if (others && !asked.some(a => others.some(b => a === b || a.startsWith(b + '.') || b.startsWith(a + '.')))) return true
+  }
+  const theirUnits = numberedEntities(shown)
+  for (const [unit, asked] of numberedEntities(question)) {
+    const others = theirUnits.get(unit)
+    if (others && !asked.some(a => others.includes(a))) return true
   }
   const asked = products(question), named = products(title)
   return asked.length > 0 && named.length > 0 && !asked.some(t => containsName(shown, t)) &&
@@ -2011,25 +2084,82 @@ function summaryCue(note, summary, text, pool, question) {
   return (start > 0 ? '…' : '') + slice + (start + CUE_CHARS < chars.length ? '…' : '')
 }
 
+/** Whether a 2-char Han match at `[i, end)` is torn out of a 3-char compound noun (e.g. "停机" in "停机坪的").
+ * @param {string} q @param {number} i @param {number} end @param {string} shown */
+function tornCompound(q, i, end, shown) {
+  if (end - i !== 2) return false
+  const after = end < q.length && tells(q[end]) && (end + 1 >= q.length || !tells(q[end + 1])) && !shown.includes(q.slice(i, end + 1))
+  const before = i > 0 && tells(q[i - 1]) && (i - 2 < 0 || !tells(q[i - 2])) && !shown.includes(q.slice(i - 1, end))
+  return after || before
+}
+
+/** Count distinct non-aspect rare topical points shared between `text` and `note.title`,
+ * plus whether `note.summary` echoes a clean rare 2+ Han-char phrase from `text`.
+ * @param {string} text @param {Note} note @param {Note[]} pool */
+function titleMatterMatch(text, note, pool) {
+  if (!note.summary) return { titlePoints: 0, echoes: false }
+  const q = normalized(text), title = normalized(note.title), s = normalized(note.summary), shown = visibleText(note)
+  const all = pool.map(visibleText)
+  /** @param {string} part */
+  const rare = (part) => all.filter(other => other.includes(part)).length <= Math.max(2, pool.length * RARE)
+  const generic = (/** @type {string} */ w) => ASPECTS.has(w) || VAGUE.has(w) || PLAIN_PAIRS.has(w) || CIRCUMSTANCES.has(w)
+  let titlePoints = 0, echoes = false
+  for (let i = 0; i < q.length; ) {
+    if (!tells(q[i])) { i++; continue }
+    let tEnd = i
+    while (tEnd < q.length && tells(q[tEnd]) && title.includes(q.slice(i, tEnd + 1))) tEnd++
+    let sEnd = i
+    while (sEnd < q.length && tells(q[sEnd]) && s.includes(q.slice(i, sEnd + 1))) sEnd++
+    if (sEnd - i >= 2) {
+      const seg = q.slice(i, sEnd)
+      if (!generic(seg) && rare(seg) && !tornCompound(q, i, sEnd, shown)) echoes = true
+    }
+    if (tEnd - i >= 2) {
+      const seg = q.slice(i, tEnd)
+      if (!generic(seg) && rare(seg) && !tornCompound(q, i, tEnd, shown)) titlePoints++
+      i = tEnd
+    } else if (tEnd > i && rare(q[i]) && !(i > 0 && tells(q[i - 1])) && !(tEnd < q.length && tells(q[tEnd]))) {
+      titlePoints++
+      i = tEnd
+    } else {
+      i++
+    }
+  }
+  return { titlePoints, echoes }
+}
+
 /** Whether a clear match may give its summary. The last check for every mode, also when no engine has scored.
  * Someone who takes up an old chat by name decides that alone, unless it plainly is another matter.
  * @param {Row} note @param {string} text All that was said, redacted.
- * @param {boolean} resumed @param {Note[]} pool */
-function upheld(note, text, resumed, pool) {
+ * @param {boolean} resumed @param {Note[]} pool @param {Row[]} [peers] */
+function upheld(note, text, resumed, pool, peers = []) {
   if (!note.summary) return true
   if ([text, proseOf(text)].some(said => contradicts(said, note))) return false
   // An engine that compared only a part of the message cannot vouch for the rest.
   const { engine } = note
   const vouched = !!engine && normalized(engine.read) === normalized(text)
   if (resumed) return true
-  const { whole, inTitle, inSummary } = sharedPoints(proseOf(text), note, pool)
-  const together = namedTogether(normalized(proseOf(text)), note, pool)
+  const prose = proseOf(text)
+  const { whole, names, inTitle, inSummary } = sharedPoints(prose, note, pool)
+  const together = namedTogether(normalized(prose), note, pool)
   if (engine?.alone) return vouched && together !== 'many'
-  if (whole || together === 'many') return whole
+  // When a multi-entity comparison selects separate chats covering every asked name
+  // (e.g. "P2 和 P3 滤芯寿命差多少"), each matched chat is unambiguous if it also shares the matter.
+  const multiCovered = together === 'many' && peers.length > 1 &&
+    products(normalized(prose)).every(t => peers.some(p => containsName(visibleText(p), t)))
+  if (whole || (together === 'many' && !multiCovered)) return whole
+  // Two separate non-aspect rare points in the title (subject + specific aspect), or a rare product name
+  // or matched numbered unit plus a clean title aspect, confirm the exact matter when the summary echoes it.
+  const { titlePoints, echoes } = titleMatterMatch(prose, note, pool)
+  const titleUnits = numberedEntities(normalized(note.title))
+  const unitMatched = [...numberedEntities(normalized(prose))].some(([u, asked]) =>
+    asked.some(a => titleUnits.get(u)?.includes(a)))
+  const twoTitlePoints = (titlePoints >= 2 || ((names >= 1 || unitMatched) && titlePoints >= 1)) &&
+    !HOWTO_ASK.test(prose) && echoes
   // The subject alone, as in "客服话术培训请谁来讲", may be about any side of it. An engine without a doubt
   // settles that, and so do several names that only this chat has together. Names alone never do: "game7
   // 和 arc 哪个好玩" is about neither of the troubles with them.
-  return inSummary > 0 || (inTitle > 0 && (vouched || together === 'one'))
+  return inSummary > 0 || twoTitlePoints || (inTitle > 0 && (vouched || together === 'one'))
 }
 
 // Replayed IDs are scoped to the receiving chat. Never store the prompt or the
@@ -2127,7 +2257,8 @@ kettu.on('session.beforeSend', async ({ sessionId, session, text }) => {
     const cue = follow && intent ? normalized(query).replace(POLITE, '') : ''
     const explicitBack = !!(cue && (HISTORY.test(cue) || /^(?:resume\b|说回|回到|聊回)/.test(cue)))
     const upgrade = explicitBack && link?.[2] === 'weak'
-    if (follow && (state.muted.includes(sessionId) || (link && !upgrade))) return
+    if (follow && (state.muted.includes(sessionId) || (link && !upgrade) ||
+        match.ids.slice(1).some(id => linkOf(state, sessionId, id)))) return
     rememberHints(state, sessionId, match.ids, !follow && !browse && !intent ? match.faint : undefined)
     changed = true
     return { attach: [{ title: match.title, text: match.text }] }
@@ -2153,8 +2284,7 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
     follow ? on('followUp', true) : false,
   ])
   if (!attach || (follow && (!adaptive || !allowFollow)) || preferenceRevision !== revision) return
-  // Automatic follow-ups rank live titles first; up-to-date saved summaries only serve as a
-  // strict title-aligned fallback and are never attached on follow-up turns.
+  // Default follow-ups use summaries for title-aligned matching only.
   if (localVectors && adaptive && semantic && !strict && !intent && !browse && !follow && zh &&
       !progressTopic(query) && !skipAutomatic(query)) {
     const mask = 1 | (summaries && show ? 2 : 0) | (summaries && keywords ? 4 : 0)
@@ -2206,6 +2336,7 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   const recent = notes.filter((note) => note.at >= started - RECENT)
   const wide = !intent && !strict && (!adaptive || browse)
   if (!browse && !intent && !status && !wide && skipAutomatic(query)) return
+  if (follow && !intent && placeholderAsk(query)) return
   const useSemantic = semantic && adaptive && !strict && !browse && !follow
   /** @type {Map<string, string>} */
   let spent = new Map()
@@ -2218,6 +2349,7 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   /** Matches by a technical name or two separate points, even where they are too weak to claim much.
    * @type {Set<string>} */
   const literal = new Set()
+  let tentative = ''
   // A named status check can search the entire retention window if recent
   // work did not match. A bare status check stays within seven days.
   let weak = status !== null
@@ -2276,6 +2408,9 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
         }
         if (!strict && !chosen.length && !intent?.title && !intent?.range && summaries && show) {
           chosen = followSummaryMatch(topic, notes, semantic, started, question)
+          // Keep a single literal title candidate for the optional worker to
+          // check. It is never a fallback if scoring fails or is disabled.
+          if (!chosen.length && !intent && maybe.length === 1) tentative = maybe[0].id
         }
       } else if (!strict && !sure.length) {
         // A named subject never falls back to the latest unrelated session.
@@ -2297,6 +2432,15 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   }
   // "计划进展如何" has no subject to compare.
   const hasSubject = !core || core.size > 0 || core.names.size > 0
+  const said = hide(rawInput)
+  // Drop candidates that explicitly contradict the asked entity/version/unit whenever a
+  // consistent candidate already matched, so adjacent versions or units never leak alongside.
+  const dropContradicting = (/** @type {Note[]} */ list) => {
+    if (browse || wide || intent?.title || intent?.range || list.length < 2) return list
+    const kept = list.filter(n => ![said, proseOf(said)].some(s => contradicts(s, n)))
+    return kept.length ? kept : list
+  }
+  chosen = dropContradicting(chosen)
   let fallback = false
   if (refineLocal && useSemantic && !browse && !intent && !status && !wide && !strict && !follow && zh && hasSubject) {
     const live = () => revision === preferenceRevision && currentReceiver(state, sessionId, project)
@@ -2320,21 +2464,42 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
       weak = !!refined.weak
     }
   }
-  const named = distinct(chosen).slice(0, follow ? 1 : max)
+  chosen = dropContradicting(chosen)
+  let named = distinct(chosen).slice(0, follow ? 1 : max)
+  const first = named[0]?.id || tentative
+  if (!first) return
+  let detailed = false
+  if (follow && refineFollow && zh && semantic && !strict && summaries && show &&
+      !intent?.title && !intent?.range && !linkOf(state, sessionId, first) &&
+      await on('followUpDetails', false)) {
+    const live = () => revision === preferenceRevision && currentReceiver(state, sessionId, project) &&
+      !state.muted.includes(sessionId)
+    if (!live()) return
+    // Never upgrade an already-seen pointer, use keywords, or bypass the
+    // freshness checks in available(). Only the engine can authorize details.
+    const eligible = notes.filter(n => n.summaryText && !linkOf(state, sessionId, n.id))
+      .map(n => ({ ...n, summary: n.summaryText, words: '' }))
+    const extra = await refineFollow(rawInput, eligible, first, Math.min(2, max), started, live, state, !!tentative)
+    if (!live()) return
+    if (extra.length) {
+      if (extra.some(n => sources.get(n.id)?.summary !== n.summary)) return
+      named = extra
+      detailed = !tentative
+    }
+  }
   if (!named.length) return
   const earlier = wide && titles
     ? distinct([...named, ...(browse ? notes : recent)]).slice(named.length, named.length + titles)
     : []
   // Each row is clear or faint by itself. A faint one is a title and an ID, with at most a single
   // matching summary clause when the title drifted and only the summary explains why it matched.
-  const said = hide(rawInput)
   /** @type {Row[]} */
   const rows = named.map((n) => {
-    if (!(weak || follow || (!wide && !upheld(n, said, !!intent, notes)))) return n
+    if (detailed || !(weak || follow || (!wide && !upheld(n, said, !!intent, notes, named)))) return n
     const cue = !fallback && !follow && !wide && !status ? summaryCue(n, allowedSummary.get(n.id) ?? '', said, notes, core ?? question) : ''
     return { ...n, summary: '', faint: true, ...(cue ? { cue } : {}) }
   })
-  const kind = follow ? 'weak' : intent ? 'resume' : rows.every(n => n.faint) ? 'weak' : wide ? 'normal' : 'strong'
+  const kind = detailed ? 'strong' : follow ? 'weak' : intent ? 'resume' : rows.every(n => n.faint) ? 'weak' : wide ? 'normal' : 'strong'
   const result = hint(rows, earlier, zh, kind, currentAgent)
   if (result) {
     const faint = new Set(rows.filter(n => n.faint).map(n => n.id))
@@ -2855,12 +3020,12 @@ function firstUse(zh, fillCount, left) {
 const BEFORE_YOU_TURN_IT_ON = {
   zh:
     '本插件只做近期同项目对话的轻量衔接，不读写 Kettu 原生记忆。仅对勾选项目记录线索；保存后会补入近期标题，若开启摘要还会自动处理近期已闲置会话（默认每项目补写最近 5 条）。\n' +
-    '【历史会话会发给两类模型】① 生成摘要（默认开启）会把历史会话标题和脱敏片段发给 Kettu 配置的轻量模型；② 首句或手动召回可将旧标题、ID 和摘要发给当前模型，中途自动召回只附标题和 ID。智能体按需回看时原文也会进入当前上下文。原会话、轻量模型与当前会话可能分属不同服务商，已发出内容无法撤回。\n' +
+    '【历史会话会发给两类模型】① 生成摘要（默认开启）会把历史会话标题和脱敏片段发给 Kettu 配置的轻量模型；② 首句或手动召回可将旧标题、ID 和摘要发给当前模型，中途默认只附一条标题和 ID，原生版开启「增强模式下的追问详情」后可附最多两条及摘要。智能体按需回看时原文也会进入当前上下文。原会话、轻量模型与当前会话可能分属不同服务商，已发出内容无法撤回。\n' +
     '不想调用小模型可先关闭「生成摘要」改用纯标题；任意普通消息可用 [回忆] 扩大范围，用 [临时] 跳过本次会话（Kettu 仍保留对话）。插件会保留排除 ID 以防重新导入。\n' +
     '常见密钥、鉴权头、Cookie、邮箱、手机号和身份证号会尝试隐去，但不保证全部认出；涉密项目请不要勾选。笔记以明文存在本机，没有加密；插件未申请联网权限。',
   en:
     'ThreadTail handles lightweight continuity for recent chats in selected projects and never reads or changes Kettu’s Memory. Saving imports recent titles and, when summaries are on, processes idle chats (up to 5 per project by default).\n' +
-    'Past chats go to two models: (1) With summaries on (default), titles and redacted history excerpts are sent to your configured light model; (2) First messages and [recall] can send titles, IDs and summaries to the current model. Automatic follow-ups send a title and ID only. The agent may also read original turns into this context. Providers may differ, and sent data cannot be recalled.\n' +
+    'Past chats go to two models: (1) With summaries on (default), titles and redacted history excerpts are sent to your configured light model; (2) First messages and [recall] can send titles, IDs and summaries to the current model. Follow-ups send one title and ID by default. The optional detailed follow-ups in enhanced mode can send up to two with summaries. The agent may also read original turns into this context. Providers may differ, and sent data cannot be recalled.\n' +
     'Disable summaries for titles only. Use [recall] to widen search or [no-memory] to exclude a chat (Kettu still keeps it). Exclusion IDs stay to prevent re-import.\n' +
     'Redaction is incomplete—avoid confidential projects. Local notes are unencrypted. No network permission.',
 }

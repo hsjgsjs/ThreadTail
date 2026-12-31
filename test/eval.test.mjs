@@ -5,7 +5,7 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { metrics, scoreTurn, gates, compare, compareEnhanced } from '../dev/eval/score.mjs'
+import { metrics, scoreTurn, scoreChoices, gates, compare, compareEnhanced } from '../dev/eval/score.mjs'
 import { openEngine } from '../dev/eval/engine.mjs'
 import { localPlugin } from '../dev/package-engine.mjs'
 import { reviewForm, scoreReview } from '../dev/eval/review.mjs'
@@ -18,6 +18,25 @@ const notes = [
 ]
 const turn = (key, target, hint, seen = new Set()) =>
   scoreTurn({ key, target, chat: 'one', suite: 'dialogue' }, hint, notes, seen)
+
+test('multiple acceptable sources keep clean hits separate from exact coverage and disclosure', () => {
+  const choices = { a: 'either', b: 'cue', c: 'title' }
+  const partial = { ids: ['b', 'a'], details: ['a'], cues: ['b'] }
+  const score = scoreChoices(partial, choices)
+  assert.equal(score.cleanHit, true)
+  assert.deepEqual(score.missing, ['c'])
+  assert.equal(score.complete, false)
+  assert.equal(scoreChoices({ ...partial, ids: ['c', 'b', 'a'] }, choices).complete, true)
+  const tooMuch = scoreChoices({ ids: ['c', 'b', 'a'], details: ['b'], cues: ['c'] }, choices)
+  assert.equal(tooMuch.exact, true)
+  assert.equal(tooMuch.complete, false)
+  assert.deepEqual(tooMuch.over, ['c', 'b'])
+  assert.equal(scoreChoices(partial, { a: 'either' }).cleanHit, false)
+  assert.equal(scoreChoices(partial, null), null)
+  assert.equal(scoreChoices(partial, {}).interrupted, true)
+  assert.equal(scoreChoices({ ids: [], details: [] }, {}).complete, true)
+  assert.throws(() => scoreChoices({ ids: [], details: ['a'] }, choices))
+})
 
 test('a correct ID with another source’s summary does not count as a usable detail', () => {
   const wrong = turn('1', 'x-1', '（id: y）规则已更新。 (id: x-1)')

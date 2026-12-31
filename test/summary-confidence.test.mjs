@@ -119,6 +119,20 @@ test('a clear winner with evidence outside the model gives its summary, and only
   assert.deepEqual([idsOf(classic), told(classic)], [['m9'], []])
 })
 
+test('a short update can use a unique topic in both visible fields, without opening unrelated summaries', async () => {
+  const own = note('own', '后厨净水器试用', '净水器换了新滤芯，等复测报告。', -1)
+  const notes = [own, ...NOTES]
+  const q = '净水器有什么新进展吗'
+  const scores = level({ own: 0.65, m1: 0.57 }, notes)
+  assert.deepEqual(await answer(q, scores, { notes }), [['own'], ['own']])
+  assert.deepEqual(await answer(q, scores, { notes, settings: { attachSummary: false } }), [['own'], []])
+  assert.deepEqual(await answer(q, level({ own: 0.65, m1: 0.64 }, notes), { notes }), [['own'], []])
+  const rival = [...notes, note('other', '装修计划', '准备安装净水器。', 30)]
+  assert.deepEqual(judge(q, [...scores, 0.4], { notes: rival, chosen: ['own'] }), [['own'], []])
+  assert.deepEqual(judge('净水器租赁有什么新进展吗', scores, { notes, chosen: ['own'] }), [['own'], []])
+  assert.deepEqual(judge(q, scores, { notes, chosen: ['own'], read: q + '？' }), [['own'], []])
+})
+
 test('another task on the same subject keeps the title only, however high it scores', async () => {
   // Real scores. The first three score and lead like many right answers.
   for (const [text, id, scores] of [
