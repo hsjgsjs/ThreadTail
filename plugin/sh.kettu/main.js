@@ -1871,7 +1871,15 @@ const KINDS = new Set('app api ip url web ui pdf wifi wi-fi gps usb cpu gpu pc t
 function editions(text) {
   /** @type {Map<string, string[]>} */
   const found = new Map()
-  for (const [, name, version] of text.matchAll(EDITION)) found.set(name, [...(found.get(name) ?? []), version])
+  for (const match of text.matchAll(EDITION)) {
+    const [, name, version] = match
+    const versions = [...(found.get(name) ?? []), version]
+    // A comparison can omit the second product name, as in "Tool 1.8 和 1.9".
+    const rest = text.slice(match.index + match[0].length)
+    const other = /^\s*(?:和|与|跟|、|对比|vs\.?)\s*v?(\d+(?:\.\d+)+)(?![\d.])/.exec(rest)
+    if (other) versions.push(other[1])
+    found.set(name, versions)
+  }
   return found
 }
 
@@ -1883,9 +1891,62 @@ const NUMBERED_EN = /(?<![a-z0-9])([a-z])\s*([区栋楼座厅馆线组班])(?![a
 function numberedEntities(text) {
   /** @type {Map<string, string[]>} */
   const found = new Map()
-  for (const [, id, unit] of text.matchAll(NUMBERED_ZH)) found.set('号' + unit, [...(found.get('号' + unit) ?? []), id])
-  for (const [, id, unit] of text.matchAll(NUMBERED_EN)) found.set('_' + unit, [...(found.get('_' + unit) ?? []), id])
+  // Shared suffixes in "2、3号机" and "A与B区" name both sides.
+  for (const match of text.matchAll(NUMBERED_ZH)) {
+    const [, id, unit] = match
+    const pair = /(?<![\d.月-])(\d+)\s*(?:、|和|与|跟)\s*$/.exec(text.slice(0, match.index))
+    const key = '号' + unit
+    found.set(key, [...(found.get(key) ?? []), ...(pair ? [pair[1]] : []), id])
+  }
+  for (const match of text.matchAll(NUMBERED_EN)) {
+    const [, id, unit] = match
+    const pair = /(?<![a-z0-9])([a-z])\s*(?:、|和|与|跟)\s*$/.exec(text.slice(0, match.index))
+    const key = '_' + unit
+    found.set(key, [...(found.get(key) ?? []), ...(pair ? [pair[1]] : []), id])
+  }
   return found
+}
+
+/** A number on a title identifies the subject even if the summary compares
+ * another unit. A question naming both units can use either note.
+ * @param {Map<string, string[]>} asked @param {string} title @param {string} shown */
+function differentUnit(asked, title, shown) {
+  if (!asked.size) return false
+  const primary = numberedEntities(title)
+  for (const [unit, ids] of asked) {
+    const other = primary.get(unit) ?? numberedEntities(shown).get(unit)
+    if (other && !ids.some(id => other.includes(id))) return true
+  }
+  return false
+}
+
+/** A direct product release lookup is more specific than a migration
+ * question. A different release may still be useful during an upgrade.
+ * @param {string} question @param {string} title */
+function differentRelease(question, title) {
+  if (!/\d\.\d/.test(question) || !/\d\.\d/.test(title) || /升级|更新|降级|迁移|回退|回滚|切换|兼容|从|到/.test(question)) return false
+  const theirs = editions(title)
+  for (const [name, asked] of editions(question)) {
+    const other = theirs.get(name)
+    if (other && asked.every(a => a.includes('.') && other.every(b =>
+      b.includes('.') && a !== b && !a.startsWith(b + '.') && !b.startsWith(a + '.')))) return true
+  }
+  return false
+}
+
+/** Same long subject with different qualifiers, e.g. two seasonal editions
+ * of one event. Require an exact title in the question and a short,
+ * unmentioned difference. Never collapse two named sides of a comparison.
+ * @param {string} question @param {string} exact @param {string} rival */
+function siblingTitle(question, exact, rival) {
+  if (question.includes(rival)) return false
+  let start = 0, end = 0
+  const shorter = Math.min(exact.length, rival.length)
+  while (start < shorter && exact[start] === rival[start]) start++
+  while (start + end < shorter && exact[exact.length - end - 1] === rival[rival.length - end - 1]) end++
+  if (start + end < 4) return false
+  const a = exact.slice(start, exact.length - end), b = rival.slice(start, rival.length - end)
+  return /^[\u3400-\u9fff]{1,3}$/.test(a) && /^[\u3400-\u9fff]{1,3}$/.test(b) && !question.includes(b)
 }
 
 /** Whether a question is plainly about something else than what is visible of the note: the other direction,
@@ -1913,11 +1974,7 @@ function contradicts(text, note) {
     const others = theirs.get(name)
     if (others && !asked.some(a => others.some(b => a === b || a.startsWith(b + '.') || b.startsWith(a + '.')))) return true
   }
-  const theirUnits = numberedEntities(shown)
-  for (const [unit, asked] of numberedEntities(question)) {
-    const others = theirUnits.get(unit)
-    if (others && !asked.some(a => others.includes(a))) return true
-  }
+  if (differentUnit(numberedEntities(question), title, shown)) return true
   const asked = products(question), named = products(title)
   return asked.length > 0 && named.length > 0 && !asked.some(t => containsName(shown, t)) &&
     !named.some(t => containsName(question, t))
@@ -2428,12 +2485,23 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   // "计划进展如何" has no subject to compare.
   const hasSubject = !core || core.size > 0 || core.names.size > 0
   const said = hide(rawInput)
-  // Drop candidates that explicitly contradict the asked entity/version/unit whenever a
-  // consistent candidate already matched, so adjacent versions or units never leak alongside.
+  // Check again after reranking: a local score may have introduced a new
+  // candidate. Explicit identifiers cannot be replaced by another unit even
+  // when it is the only nearby result.
+  const request = normalized(proseOf(said))
+  const units = numberedEntities(request)
+  const specific = !browse && !wide && !intent?.title
+  /** @param {Note} n */
+  const compatible = n => !specific || (!differentUnit(units, normalized(n.title), visibleText(n)) &&
+    !differentRelease(request, normalized(n.title)))
   const dropContradicting = (/** @type {Note[]} */ list) => {
-    if (browse || wide || intent?.title || intent?.range || list.length < 2) return list
-    const kept = list.filter(n => ![said, proseOf(said)].some(s => contradicts(s, n)))
-    return kept.length ? kept : list
+    if (!specific) return list
+    const consistent = list.filter(compatible)
+    if (intent?.range || consistent.length < 2) return consistent
+    const kept = consistent.filter(n => ![said, request].some(s => contradicts(s, n)))
+    if (!kept.length) return consistent
+    const namedTitles = kept.map(n => normalized(n.title)).filter(t => t.length >= 5 && request.includes(t))
+    return kept.filter(n => !namedTitles.some(t => siblingTitle(request, t, normalized(n.title))))
   }
   chosen = dropContradicting(chosen)
   let fallback = false
@@ -2472,7 +2540,7 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
     if (!live()) return
     // Never upgrade an already-seen pointer, use keywords, or bypass the
     // freshness checks in available(). Only the engine can authorize details.
-    const eligible = notes.filter(n => n.summaryText && !linkOf(state, sessionId, n.id))
+    const eligible = notes.filter(n => n.summaryText && !linkOf(state, sessionId, n.id) && compatible(n))
       .map(n => ({ ...n, summary: n.summaryText, words: '' }))
     const extra = await refineFollow(rawInput, eligible, first, Math.min(2, max), started, live, state, !!tentative)
     if (!live()) return

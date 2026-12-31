@@ -565,3 +565,39 @@ test('sample values may need an agreed template, and a refusal still wins', asyn
     }
   }
 })
+
+test('unit mismatches cannot survive alone, on fallback, or after a high model score', async () => {
+  const halls = [note('one', '1号厅灯光控制故障', '灯光控制故障换了驱动，2号厅也要复测。'),
+    note('two', '2号厅灯光控制故障', '灯光控制故障换了保险丝。')]
+  const wrong = judge((q, d) => d.includes('1号厅') ? 0.95 : 0.7)
+  for (const engine of [null, wrong, WITHOUT['too slow']]) {
+    for (const notes of [[halls[0]], halls]) {
+      assert.deepEqual(await idsOf(notes, '11号厅灯光控制故障怎么解决的', { engine }), [])
+      assert.deepEqual(await idsOf(notes, '之前说过的3号厅灯光控制故障', { engine, later: true }), [])
+    }
+    assert.deepEqual(await idsOf(halls, '2号厅灯光控制故障怎么解决的', { engine }), ['two'])
+    assert.deepEqual(await idsOf([halls[0]], '2号厅灯光控制故障怎么解决的', { engine }), [])
+    assert.deepEqual(await idsOf([note('a', 'A区网络断连', '检查供电。')], 'B区网络断连如何处理', { engine }), [])
+  }
+  for (const q of ['1、2号厅灯光控制故障分别怎么修的', '1号厅与2号厅灯光控制故障分别怎么修的']) {
+    assert.deepEqual((await idsOf(halls, q)).sort(), ['one', 'two'])
+  }
+  assert.deepEqual(await idsOf(halls, '继续「1号厅灯光控制故障」，看看能不能用在3号厅'), ['one'])
+})
+
+test('direct release lookups reject neighboring releases but keep a shared-name comparison', async () => {
+  const notes = [note('a', 'Lime 2.1 启动耗时', '启动耗时是40毫秒。'), note('b', 'Lime 2.2 启动耗时', '启动耗时是60毫秒。')]
+  for (const engine of [null, drawn]) {
+    assert.deepEqual(await idsOf(notes, 'Lime 2.10 启动耗时是多少', { engine }), [])
+    assert.deepEqual((await idsOf(notes, 'Lime 2.1 和 2.2 启动耗时分别是多少', { engine })).sort(), ['a', 'b'])
+  }
+})
+
+test('an exact title separates otherwise identical subjects, leaving comparisons intact', async () => {
+  const notes = [note('a', '春季巡演预售比例', '春季巡演预售比例为20%。'),
+    note('b', '秋季巡演预售比例', '秋季巡演预售比例为40%。')]
+  for (const engine of [null, drawn]) {
+    assert.deepEqual(await idsOf(notes, '秋季巡演预售比例是多少', { engine }), ['b'])
+    assert.deepEqual((await idsOf(notes, '春季和秋季巡演预售比例各是多少', { engine })).sort(), ['a', 'b'])
+  }
+})
