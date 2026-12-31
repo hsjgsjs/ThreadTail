@@ -429,3 +429,26 @@ test('a title beside a clear match stays unconfirmed, and can be asked for by na
   assert.deepEqual(await links(settled), [['query', 'own']])
   assert.equal(await ask(settled, '说回之前的会员名单导出丢行', { lastTurn }), '')
 })
+
+test('a second high score needs a distinct subject, and details require the whole pair', () => {
+  const notes = [
+    note('day', '中旬库房温度', '中旬均值为18度。', 0),
+    note('night', '下旬库房温度', '下旬均值为16度。', 1),
+    ...NOTES.slice(2),
+  ]
+  const scores = level({ day: 0.82, night: 0.8 }, notes)
+  const pick = (question, whole = true, pool = notes, values = scores) =>
+    Array.from(inner.decide(pool, values, [pool[0]], false, new Set(), 2, false, question, Date.now(), whole).chosen)
+  assert.deepEqual(pick('中旬库房温度是多少').map(n => n.id), ['day'])
+  const q = '中旬和下旬的库房温度相差多少'
+  const both = pick(q)
+  assert.deepEqual(both.map(n => n.id), ['day', 'night'])
+  assert.equal(both[1].summary, notes[1].summary)
+  assert.ok(inner.upheld(both[1], q, false, notes, both))
+  assert.ok(!inner.upheld(both[1], q, false, notes, [both[1]]))
+  assert.ok(!inner.upheld(both[1], q + '，另做一件事', false, notes, both))
+  assert.ok(!pick(q, false)[1].summary)
+  const hidden = notes.map(n => n.id === 'night' ? { ...n, summary: '均值为16度。', words: '下旬' } : n)
+  assert.ok(!pick(q, true, hidden)[1].summary)
+  assert.equal(pick(q, true, notes, level({ day: 0.82, night: 0.8, m2: 0.79 }, notes)).length, 1)
+})

@@ -877,7 +877,8 @@
     const result = await scoreLocal(query, rawInput, notes, started, live, state, false)
     if (result.kind !== 'rated') return result
     const { pool, scores, isLong, qText } = result
-    return { kind: 'scored', ...decide(pool, scores, chosen, weak, literal, max, isLong, qText, started) }
+    const wholeInput = normalized(qText) === normalized(hide(rawInput || query))
+    return { kind: 'scored', ...decide(pool, scores, chosen, weak, literal, max, isLong, qText, started, wholeInput) }
   }
 
   // On a trade-off question a single topical phrase may be all we get.
@@ -889,6 +890,28 @@
     return [...text.matchAll(/(?=([\u3400-\u9fff]{3}))/g)].some(([, phrase]) =>
       kept.includes(phrase.slice(0, 2)) && kept.includes(phrase.slice(1)) &&
       n.title.includes(phrase) && n.summary.includes(phrase) && tellingChars(phrase).size >= 2)
+  }
+
+  // A second high score often repeats the first subject. Require separate
+  // words on opposite sides of a conjunction, each naming just one title.
+  // Keywords never count here. For details the two words must also occur
+  // in their respective current summaries.
+  function separateTopics(question, a, b, details) {
+    const parts = normalized(question).split(/以及|还有|和|与|跟|、/)
+    if (parts.length < 2) return false
+    // 上 and 下 normally break words, but here they distinguish periods.
+    const points = text => new Set([...terms(text), ...(text.match(/[上中下]旬|[上下]半年/g) ?? [])])
+    const requested = parts.map(part => [...points(part)].filter(t =>
+      t && !VAGUE.has(t) && !ASPECTS.has(t) && !CIRCUMSTANCES.has(t) &&
+      !COMMON_NAMES.has(t) && !/^\d/.test(t)))
+    const names = (note, other) => {
+      const rival = points(visibleText(other))
+      const title = points(note.title), summary = points(note.summary)
+      return requested.map(part => part.some(t =>
+        !rival.has(t) && title.has(t) && (!details || summary.has(t))))
+    }
+    const left = names(a, b), right = names(b, a)
+    return left.some((hit, i) => hit && right.some((other, j) => other && i !== j))
   }
 
   // Compare a short list of fresh, independently anchored notes.
@@ -925,7 +948,8 @@
       if (score(primary) < 0.60) return []
       const second = candidates.filter(c => c !== primary && !same(primary.n.title, c.n.title) &&
         score(c) >= 0.60 && c.kept.some(t => !primary.kept.includes(t)) &&
-        primary.kept.some(t => !c.kept.includes(t))).sort((a, b) => score(b) - score(a))[0]
+        primary.kept.some(t => !c.kept.includes(t)) &&
+        separateTopics(clean, primary.n, c.n, false)).sort((a, b) => score(b) - score(a))[0]
       const matches = second ? [primary.n, second.n] : [primary.n]
       // Don't pass a version or product contradiction, even when two titles
       // together (rather than one by itself) are needed to cover the names.
@@ -1106,10 +1130,10 @@
    * their summaries, except for a winner that is clearly meant.
    * @param {Note[]} pool @param {number[]} scores @param {Note[]} chosen @param {boolean} weak
    * @param {Set<string>} literal @param {number} max @param {boolean} isLong
-   * @param {string} question @param {number} started
+   * @param {string} question @param {number} started @param {boolean} [wholeInput]
    * @returns {{ chosen: Note[], weak: boolean }}
    */
-  function decide(pool, scores, chosen, weak, literal, max, isLong, question, started) {
+  function decide(pool, scores, chosen, weak, literal, max, isLong, question, started, wholeInput = false) {
     const small = pool.length < 3
     const byId = new Map(pool.map((n, i) => [n.id, { n, bi: scores[i] }]))
     const ranked = [...byId.values()].sort((a, b) => b.bi - a.bi)
@@ -1145,12 +1169,26 @@
         const companion = ranked.slice(0, 2).find((r) =>
           r.n.id !== kept[0].id && !same(r.n.title, kept[0].title) && !contradicts(question, r.n) &&
           r.bi >= 0.65 && r.bi - med >= 0.16 && r.bi - at(2) >= 0.08 && bi(kept[0]) - r.bi <= 0.10)
-        if (companion) {
-          const allowDetail = companion.bi >= 0.72 && companion.bi - at(2) >= 0.15 && !conflicts(question, companion.n)
-          kept.push(allowDetail ? companion.n : { ...companion.n, summary: '', faint: true })
+        if (companion && separateTopics(question, kept[0], companion.n, false)) {
+          kept.push({ ...companion.n, summary: '', faint: true })
         }
       }
       if (kept.length === 2) {
+        // A combined question dilutes each score. When the two best notes
+        // have separate corroborated subjects, let the caller check their
+        // full-message evidence together. Never vouch on a shortened query.
+        const a = ranked[0].n, b = ranked[1]?.n
+        if (wholeInput && !isLong && pool.length >= 4 && at(1) >= 0.60 && at(1) - at(2) >= 0.08 &&
+            kept.every(n => n.id === a.id || n.id === b.id) && a.summary && b.summary &&
+            separateTopics(question, a, b, true) &&
+            ![a, b].some(n => contradicts(question, n)) &&
+            !conflicts(question, { title: a.title + ' ' + b.title, summary: a.summary + ' ' + b.summary })) {
+          for (const [i, n] of kept.entries()) {
+            const original = n.id === a.id ? a : b
+            const partner = original === a ? b.id : a.id
+            kept[i] = { ...original, engine: { read: question, alone: false, partner } }
+          }
+        }
         // Check original note summary presence before hideDetail stripped summary on `chosen`.
         const [bare, full] = kept.map((n) => !!byId.get(n.id)?.n.summary)
         if (bi(kept[1]) - bi(kept[0]) >= (!bare && full ? 0.08 : 0.02)) kept.reverse()

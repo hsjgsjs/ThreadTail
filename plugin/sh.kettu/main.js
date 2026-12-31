@@ -2094,7 +2094,7 @@ function sharedPoints(text, note, pool) {
 /** A chat on its way into a hint. `faint`: worth a title and an ID only (plus an optional single-clause
  * `cue` when the title drifted and only the summary explains the match). `engine`: the optional engine is sure
  * of it, by the text it has read, and `alone` if the words in common would not do.
- * @typedef {Note & { faint?: boolean, cue?: string, engine?: { read: string, alone: boolean } }} Row */
+ * @typedef {Note & { faint?: boolean, cue?: string, engine?: { read: string, alone: boolean, partner?: string } }} Row */
 
 /**
  * Extracts a single matching clause from `summary` when a faint match came from the summary rather than
@@ -2226,6 +2226,7 @@ function upheld(note, text, resumed, pool, peers = []) {
   // An engine that compared only a part of the message cannot vouch for the rest.
   const { engine } = note
   const vouched = !!engine && normalized(engine.read) === normalized(text)
+  if (engine?.partner && (!vouched || !peers.some(p => p.id === engine.partner))) return false
   if (resumed) return true
   const prose = proseOf(text)
   const { whole, names, inTitle, inSummary } = sharedPoints(prose, note, pool)
