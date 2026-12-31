@@ -1512,6 +1512,17 @@ async function exclude(state, id) {
   await Promise.all([stopLocal?.(), localVectors?.clean(state, 'removed')])
 }
 
+// Someone relays that a subject came up, without saying what about it: "客服在问店里发的券".
+// Such a line resembles every note on the subject. Any question, problem or wish in it counts as content.
+const RELAYED = /^[\u3400-\u9fff]{1,10}?(?:在问|来问|问起|问到|问了|又问|都问|提到|提起|提了|说起|聊到|聊起|打听)(.{1,24})$/
+const RELAYED_CONTENT = /[?？a-z0-9]|[不没无未别]|怎|什么|啥|如何|为何|哪|几|多|谁|吗|呢|能否|是否|可否|[错坏慢卡掉丢断乱崩漏满少超重缺晚迟]|失败|异常|问题|[要想帮给请把让改加做写查看]/i
+
+/** @param {string} text */
+function bareMention(text) {
+  const topic = RELAYED.exec(text.replace(/[\s。.!！~～]+$/, ''))?.[1]
+  return !!topic && !RELAYED_CONTENT.test(topic)
+}
+
 // General knowledge, standalone utility tasks and explicitly separate greenfield work
 // should stay quiet unless the user asks for history or describes a project incident.
 const TOPIC_SWITCH = /(?:^|[，,。！？!?\s])(?:换个话题|换一个话题|另起一个话题|聊点别的|不聊这个了)(?:$|[，,。！？!?\s])/
@@ -1558,7 +1569,7 @@ function skipAutomatic(text) {
   if (SEPARATE_WORK.test(prose)) return true
   const positive = prose.replace(NEGATED_REUSE, ' ')
   if (HISTORY.test(positive) || PRIOR_BASIS.test(positive)) return false
-  if (PLACEHOLDER_ASK.test(prose) || standaloneCalculation(prose)) return true
+  if (bareMention(prose) || PLACEHOLDER_ASK.test(prose) || standaloneCalculation(prose)) return true
   if (PROJECT_CUE.test(prose)) return false
   if (FICTION.test(prose) || MOCK_DATA.test(prose)) return true
   return TOPIC_SWITCH.test(prose) || GENERAL_ASK.test(prose) || SOFT_SEPARATE.test(prose) ||

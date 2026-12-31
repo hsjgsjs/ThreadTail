@@ -601,3 +601,15 @@ test('an exact title separates otherwise identical subjects, leaving comparisons
     assert.deepEqual((await idsOf(notes, '春季和秋季巡演预售比例各是多少', { engine })).sort(), ['a', 'b'])
   }
 })
+
+test('a mention alone stays quiet in both modes, a reported problem still recalls', async () => {
+  const notes = [note('badge', '工牌打印机卡纸', '工牌打印机卡纸后清理了滚轴。'), ...works]
+  for (const engine of [null, drawn]) {
+    for (const text of ['有同事提到工牌打印机', '前台在问工牌打印机。']) {
+      const { hint, sent } = await ask(notes, text, { engine })
+      assert.equal(hint, '')
+      if (engine) assert.deepEqual(sent, [])
+    }
+    assert.deepEqual(await idsOf(notes, '有同事提到工牌打印机又卡纸了', { engine }), ['badge'])
+  }
+})

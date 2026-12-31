@@ -849,11 +849,6 @@
     backfill,
   }
 
-  // Someone relays that a subject came up, without saying what about it: "客服在问店里发的券".
-  // Such a line resembles every note on the subject. Any question, problem or wish in it counts as content.
-  const RELAYED = /^[\u3400-\u9fff]{1,10}?(?:在问|来问|问起|问到|问了|又问|都问|提到|提起|提了|说起|聊到|聊起|打听)(.{1,24})$/
-  const CONTENT = /[?？a-z0-9]|[不没无未别]|怎|什么|啥|如何|为何|哪|几|多|谁|吗|呢|能否|是否|可否|[错坏慢卡掉丢断乱崩漏满少超重缺晚迟]|失败|异常|问题|[要想帮给请把让改加做写查看]/i
-
   // A name written as one: with a digit, as in "game7", or with a capital, as in "Arc".
   const PROPER = /(?<![A-Za-z0-9])(?=[A-Za-z0-9]{2})(?:[A-Za-z]+\d|[A-Z])/
 
@@ -868,8 +863,7 @@
       const { names } = dissect(text)
       if (!count || !names.size || (names.size < 2 && !PROPER.test(text))) return false
     }
-    const topic = RELAYED.exec(text.replace(/[\s。.!！~～]+$/, ''))?.[1]
-    return !topic || CONTENT.test(topic)
+    return !bareMention(text)
   }
 
   /** @param {FallbackReason} reason @returns {Refinement} */
