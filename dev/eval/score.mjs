@@ -134,6 +134,7 @@ const SLACK = 2
 export function compareEnhanced(base, current, classic) {
   const diff = compare(base, current)
   assert.equal(current.cases, classic.cases, 'Compare both modes on the same scenarios')
+  assert.equal(current.setCases, base.setCases, 'Independent set inputs changed. Review labels and baseline together.')
   const known = new Set(classic.failures), scored = new Set(current.scored)
   const regressions = new Set(diff.regressions)
   for (const key of current.failures) if (!known.has(key)) regressions.add(key + ' (not in classic mode)')
@@ -147,10 +148,16 @@ export function compareEnhanced(base, current, classic) {
     const was = base.sets[name].enhanced
     const wasClassic = base.sets[name].classic
     assert.deepEqual([now.wanted, now.quiet], [was.wanted, was.quiet], name + ': questions changed')
+    assert.deepEqual([plain.wanted, plain.quiet], [wasClassic.wanted, wasClassic.quiet], name + ': classic questions changed')
     const worse = (metric, limit) => { if (now[metric] > limit) regressions.add(name + '/' + metric + ' ' + was[metric] + ' → ' + now[metric]) }
     for (const metric of ['hits', 'clean']) {
       if (now[metric] < was[metric] - SLACK) regressions.add(name + '/' + metric + ' ' + was[metric] + ' → ' + now[metric])
       if (plain[metric] < wasClassic[metric]) regressions.add(name + '/classic/' + metric + ' ' + wasClassic[metric] + ' → ' + plain[metric])
+    }
+    // The classic control uses no INT8 scores. Preserve its gains even when
+    // the enhanced reranker independently vetoes the same wrong pointer.
+    for (const metric of ['noise', 'wrong', 'wrongSummary']) {
+      if (plain[metric] > wasClassic[metric]) regressions.add(name + '/classic/' + metric + ' ' + wasClassic[metric] + ' → ' + plain[metric])
     }
     worse('noise', was.noise + SLACK)
     worse('wrong', was.wrong + SLACK)

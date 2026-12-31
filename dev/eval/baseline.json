@@ -5,8 +5,8 @@
       "turns": 96,
       "wanted": 72,
       "hits": 31,
-      "first": 24,
-      "clean": 19,
+      "first": 25,
+      "clean": 20,
       "withSummary": 0,
       "wrongSummary": 0,
       "quiet": 24,
@@ -16,13 +16,13 @@
       "chatsWithQuietTurns": 24,
       "disturbed": 0,
       "disturbedTwice": 0,
-      "chars": 7051,
+      "chars": 6830,
       "byGroup": {
         "首句换说法": {
           "wanted": 36,
           "hits": 31,
-          "first": 24,
-          "clean": 19,
+          "first": 25,
+          "clean": 20,
           "withSummary": 0
         },
         "首句无关": {

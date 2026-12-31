@@ -50,7 +50,7 @@
       "hits": 14,
       "first": 14,
       "clean": 14,
-      "withSummary": 5,
+      "withSummary": 6,
       "wrongSummary": 0,
       "quiet": 62,
       "noise": 1,
@@ -59,7 +59,7 @@
       "chatsWithQuietTurns": 22,
       "disturbed": 1,
       "disturbedTwice": 0,
-      "chars": 3268,
+      "chars": 3300,
       "byGroup": {
         "同词新题": {
           "quiet": 15,
@@ -98,7 +98,7 @@
           "hits": 8,
           "first": 8,
           "clean": 8,
-          "withSummary": 2
+          "withSummary": 3
         },
         "明确禁用": {
           "quiet": 5,
@@ -113,6 +113,7 @@
     "dialogue/context-shop/2/notFirst",
     "dialogue/upgrade/1/noise"
   ],
+  "setCases": "d92eff57a5f5a7dba71955bf0bd48238d1387fa05405628fe34dc5f7fc6676bc",
   "scored": [
     "probe/first-A0/1",
     "probe/first-A1/1",
@@ -175,7 +176,10 @@
         "wrong": 0,
         "quiet": 24,
         "noise": 1,
-        "wrongSummary": 0
+        "wrongSummary": 0,
+        "rightSummary": 0,
+        "due": 0,
+        "lost": []
       },
       "enhanced": {
         "wanted": 24,
@@ -183,8 +187,11 @@
         "clean": 20,
         "wrong": 1,
         "quiet": 24,
-        "noise": 3,
-        "wrongSummary": 0
+        "noise": 2,
+        "wrongSummary": 0,
+        "rightSummary": 2,
+        "due": 0,
+        "lost": []
       }
     },
     "paraphrases": {
@@ -194,8 +201,11 @@
         "clean": 10,
         "wrong": 3,
         "quiet": 60,
-        "noise": 7,
-        "wrongSummary": 0
+        "noise": 5,
+        "wrongSummary": 0,
+        "rightSummary": 0,
+        "due": 0,
+        "lost": []
       },
       "enhanced": {
         "wanted": 30,
@@ -203,8 +213,11 @@
         "clean": 19,
         "wrong": 1,
         "quiet": 60,
-        "noise": 7,
-        "wrongSummary": 0
+        "noise": 6,
+        "wrongSummary": 0,
+        "rightSummary": 4,
+        "due": 0,
+        "lost": []
       }
     },
     "title-recall": {
@@ -214,8 +227,11 @@
         "clean": 6,
         "wrong": 0,
         "quiet": 24,
-        "noise": 9,
-        "wrongSummary": 0
+        "noise": 2,
+        "wrongSummary": 0,
+        "rightSummary": 1,
+        "due": 0,
+        "lost": []
       },
       "enhanced": {
         "wanted": 24,
@@ -223,8 +239,11 @@
         "clean": 19,
         "wrong": 1,
         "quiet": 24,
-        "noise": 10,
-        "wrongSummary": 0
+        "noise": 2,
+        "wrongSummary": 0,
+        "rightSummary": 3,
+        "due": 0,
+        "lost": []
       }
     },
     "everyday 仅标题": {
@@ -235,7 +254,10 @@
         "wrong": 0,
         "quiet": 24,
         "noise": 1,
-        "wrongSummary": 0
+        "wrongSummary": 0,
+        "rightSummary": 0,
+        "due": 0,
+        "lost": []
       },
       "enhanced": {
         "wanted": 24,
@@ -244,7 +266,10 @@
         "wrong": 0,
         "quiet": 24,
         "noise": 2,
-        "wrongSummary": 0
+        "wrongSummary": 0,
+        "rightSummary": 0,
+        "due": 0,
+        "lost": []
       }
     },
     "paraphrases 仅标题": {
@@ -254,8 +279,11 @@
         "clean": 2,
         "wrong": 1,
         "quiet": 60,
-        "noise": 6,
-        "wrongSummary": 0
+        "noise": 4,
+        "wrongSummary": 0,
+        "rightSummary": 0,
+        "due": 0,
+        "lost": []
       },
       "enhanced": {
         "wanted": 30,
@@ -263,8 +291,11 @@
         "clean": 17,
         "wrong": 1,
         "quiet": 60,
-        "noise": 9,
-        "wrongSummary": 0
+        "noise": 8,
+        "wrongSummary": 0,
+        "rightSummary": 0,
+        "due": 0,
+        "lost": []
       }
     },
     "title-recall 仅标题": {
@@ -274,8 +305,11 @@
         "clean": 3,
         "wrong": 0,
         "quiet": 24,
-        "noise": 11,
-        "wrongSummary": 0
+        "noise": 4,
+        "wrongSummary": 0,
+        "rightSummary": 0,
+        "due": 0,
+        "lost": []
       },
       "enhanced": {
         "wanted": 24,
@@ -283,8 +317,11 @@
         "clean": 17,
         "wrong": 0,
         "quiet": 24,
-        "noise": 12,
-        "wrongSummary": 0
+        "noise": 4,
+        "wrongSummary": 0,
+        "rightSummary": 0,
+        "due": 0,
+        "lost": []
       }
     },
     "留出集": {
@@ -294,8 +331,11 @@
         "clean": 16,
         "wrong": 6,
         "quiet": 35,
-        "noise": 16,
-        "wrongSummary": 1
+        "noise": 7,
+        "wrongSummary": 0,
+        "rightSummary": 10,
+        "due": 10,
+        "lost": []
       },
       "enhanced": {
         "wanted": 29,
@@ -303,8 +343,11 @@
         "clean": 22,
         "wrong": 0,
         "quiet": 35,
-        "noise": 13,
-        "wrongSummary": 1
+        "noise": 3,
+        "wrongSummary": 0,
+        "rightSummary": 12,
+        "due": 10,
+        "lost": []
       }
     },
     "留出集 仅标题": {
@@ -314,8 +357,11 @@
         "clean": 11,
         "wrong": 0,
         "quiet": 35,
-        "noise": 12,
-        "wrongSummary": 0
+        "noise": 4,
+        "wrongSummary": 0,
+        "rightSummary": 0,
+        "due": 0,
+        "lost": []
       },
       "enhanced": {
         "wanted": 29,
@@ -323,8 +369,11 @@
         "clean": 20,
         "wrong": 1,
         "quiet": 35,
-        "noise": 12,
-        "wrongSummary": 0
+        "noise": 3,
+        "wrongSummary": 0,
+        "rightSummary": 0,
+        "due": 0,
+        "lost": []
       }
     }
   }

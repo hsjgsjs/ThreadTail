@@ -185,6 +185,14 @@ test('the enhanced baseline is its own, and adds no fault that the classic one d
   assert.deepEqual(compare(classic, classicDrop).regressions, ['probe/hits 31 → 30'])
   // Classic sets inside enhanced eval also cannot regress silently.
   assert.equal(broken(c => { c.sets.everyday.classic.hits -= 1 }).length, 1)
+  for (const metric of ['noise', 'wrong', 'wrongSummary']) {
+    const was = base.sets.everyday.classic[metric]
+    assert.deepEqual(broken(c => { c.sets.everyday.classic[metric]++ }),
+      [`everyday/classic/${metric} ${was} → ${was + 1}`])
+  }
+  assert.throws(() => broken(c => { c.sets.everyday.classic.quiet-- }), /classic questions changed/)
+  assert.match(base.setCases, /^[a-f0-9]{64}$/)
+  assert.throws(() => broken(c => { c.setCases = 'label change, unchanged counts' }), /Independent set inputs changed/)
   assert.throws(() => broken(c => { delete c.sets.everyday }), /Question sets changed/)
 })
 

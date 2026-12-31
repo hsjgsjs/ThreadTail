@@ -248,8 +248,10 @@ if (values.context) {
   let sets = null
   if (engine) {
     const { loadSets, tally } = await import('./eval/sets.mjs')
+    const inputs = loadSets()
+    snapshot.setCases = createHash('sha256').update(JSON.stringify(inputs)).digest('hex')
     sets = []
-    for (const set of loadSets()) sets.push({ name: set.name, classic: await ask(set, false), enhanced: await ask(set, true) })
+    for (const set of inputs) sets.push({ name: set.name, classic: await ask(set, false), enhanced: await ask(set, true) })
     snapshot.scored = turns.filter(t => t.scored).map(t => t.key)
     snapshot.sets = Object.fromEntries(sets.map(s => [s.name, { classic: tally(s.classic), enhanced: tally(s.enhanced) }]))
     assert.ok(snapshot.scored.length && engine.used.pairs, 'No question reached the engine')
