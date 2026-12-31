@@ -19,7 +19,7 @@ import { drift, leader, printQuality } from './eval/quality.mjs'
 process.env.TZ = 'UTC'
 const { values, positionals } = parseArgs({
   allowPositionals: true, options: {
-    preferences: { type: 'boolean' }, blind: { type: 'boolean' },
+    context: { type: 'string' }, preferences: { type: 'boolean' }, blind: { type: 'boolean' },
     check: { type: 'boolean' }, errors: { type: 'boolean' },
     json: { type: 'boolean' }, snapshot: { type: 'boolean' },
     review: { type: 'boolean' }, ratings: { type: 'string' },
@@ -28,12 +28,15 @@ const { values, positionals } = parseArgs({
 })
 const standalone = [values.snapshot, values.review, values.ratings].filter(Boolean)
 const calibration = [values.preferences, values.blind].filter(Boolean)
-assert.ok(positionals.length <= 1 && [values.errors, values.json, ...standalone].filter(Boolean).length <= 1 &&
+assert.ok((values.context === undefined || (['dev', 'holdout'].includes(values.context) &&
+  !(values.quality || values.check || standalone.length || calibration.length))) &&
+  positionals.length <= 1 && [values.errors, values.json, ...standalone].filter(Boolean).length <= 1 &&
   !(values.check && standalone.length) && calibration.length <= 1 &&
   !(calibration.length && (values.check || standalone.length || values.errors || values.enhanced)) &&
   !(values.enhanced && (values.review || values.ratings || !positionals.length)) && !(values.engine && !values.enhanced) &&
   !(values.record && !(values.quality && values.enhanced)) && !(values.quality && (values.check || values.errors || values.json || standalone.length || calibration.length)),
-  'Usage: node dev/eval.mjs <native plugin folder> --enhanced [--engine archive] [--quality [--record] | [--check] [--errors | --json | --snapshot]]\n' +
+  'Usage: node dev/eval.mjs [plugin folder] [--enhanced] --context dev|holdout [--json | --errors]\n' +
+  '       node dev/eval.mjs <native plugin folder> --enhanced [--engine archive] [--quality [--record] | [--check] [--errors | --json | --snapshot]]\n' +
   '       node dev/eval.mjs [plugin folder] [--quality | --blind [--json] | --preferences [--json] | --check [--errors | --json] | --snapshot | --review | --ratings file]')
 const folder = path.resolve(positionals[0] ?? path.join(import.meta.dirname, '../plugin'))
 const base = { projectKey: 'shop', origin: 'user', state: 'ready', lastTurn: null }
@@ -164,7 +167,19 @@ async function checkCachedChats({ notes, PROBES }) {
   console.log('  首次编码、引擎退出、插件重启均命中目标，后两次只编码问题')
 }
 
-if (values.quality) {
+if (values.context) {
+  const report = await (await import('./eval/context.mjs')).contextReport(values.context, replay)
+  if (engine) assert.ok(report.scored, 'No context question reached the engine')
+  if (values.json) console.log(JSON.stringify(report, null, 2))
+  else {
+    const { split, hits, need, clean, complete, facts, noise, quiet, wrongDetail, scored } = report
+    console.log(`语境 ${split} · 命中 ${hits}/${need}，无多带 ${clean}，来源齐全且无多带 ${complete}，事实齐全 ${facts}，误提示 ${noise}/${quiet}，错附详情 ${wrongDetail}，实际评分 ${scored}`)
+    if (values.errors) for (const r of report.rows) {
+      if (r.noise || (r.targets.length && !(r.complete && r.facts))) console.log(r.key, r.text,
+        '预期', r.targets, '得到', r.ids, '摘要', r.details, '片段', r.cues)
+    }
+  }
+} else if (values.quality) {
   let failed = values.record ? 0 : printQuality(await ask(mixed, false), false)
   if (!values.record) failed += await checkPuzzles()
   if (engine) {

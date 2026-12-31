@@ -221,3 +221,14 @@ test('an enhanced evaluation without a working engine fails instead of measuring
     rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('context facts must occur on the right source line and unwanted excerpts count as disclosures', async () => {
+  const { measureContext } = await import('../dev/eval/context.mjs')
+  const wanted = { a: ['16元'], b: ['12元'] }
+  const row = { ids: ['a', 'b'], details: ['a'], hint: '「甲」，16元（id: a）\n「乙」（摘要提及：12元；id: b）' }
+  assert.equal(measureContext(row, wanted).facts, true)
+  assert.equal(measureContext(row, { a: ['12元'], b: ['16元'] }).facts, false)
+  assert.equal(measureContext(row, { a: ['16元'] }).wrongDetail, true)
+  assert.equal(measureContext(row, {}).noise, true)
+  assert.throws(() => measureContext({ ...row, hint: '' }, wanted))
+})
