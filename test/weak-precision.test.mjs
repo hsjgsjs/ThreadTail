@@ -613,3 +613,21 @@ test('a mention alone stays quiet in both modes, a reported problem still recall
     assert.deepEqual(await idsOf(notes, '有同事提到工牌打印机又卡纸了', { engine }), ['badge'])
   }
 })
+
+test('a shared object does not license a different action, even with a high semantic score', async () => {
+  const notes = [note('tablet', '平板电脑连接键盘', '平板电脑配对蓝牙键盘需要打开开关。'), ...works]
+  const high = judge((_, d) => d.includes('平板') ? 0.95 : 0.4)
+  for (const engine of [null, high, WITHOUT['too slow']]) {
+    assert.deepEqual(await idsOf(notes, '平板电脑怎么清理磁盘空间', { engine }), [])
+    assert.deepEqual(await idsOf(notes, '平板电脑如何配对蓝牙键盘', { engine }), ['tablet'])
+    const lone = await ask(notes.slice(0, 1), '平板电脑怎么清理磁盘空间', { engine })
+    assert.doesNotMatch(lone.hint, /打开开关|摘要提及/)
+  }
+})
+
+test('reports of a symptom are evidence even without summaries or a shared symptom word', async () => {
+  const notes = [note('shuttle', '班车定位漂移', ''), ...bare]
+  for (const engine of [null, drawn]) {
+    assert.deepEqual(await idsOf(notes, '家长群里都在问班车的位置怎么乱跳', { engine }), ['shuttle'])
+  }
+})

@@ -1,11 +1,6 @@
 // Judges the mixed project of ./mixed.mjs by absolute rules, without a baseline: node dev/eval.mjs [folder] --quality.
 // A summary tells the model of the chat what an old chat was about, so a wrong one weighs more than a missed hint.
 
-// Classic matching has only words to go by and does not tell this one from a question about the note itself. It is
-// reported as long as that is so, and with the engine it fails. The list may only get shorter: once it is answered
-// well, its place here fails, so that it cannot come back unnoticed.
-const KNOWN_IN_CLASSIC = new Set(['手机图片上传到云盘怎么备份'])
-
 // Over all question sets, no wrong or ambiguous question came near this with the real model: the highest had
 // 0.72. Below it, a wish for more summaries would send wrong ones.
 const CLEAR_SCORE = 0.74, CLEAR_LEAD = 0.15
@@ -45,10 +40,8 @@ export function judge(rows, enhanced) {
       const fails = enhanced || wrong.length || r.ids.some(id => r.traps.includes(id))
       if (r.ids.length) say(fails ? failures : notes, `应静默，却提示了 ${r.ids.join('、')}${wrong.length ? '，还附上了摘要' : ''}`)
     } else if (wrong.length) {
-      const known = !enhanced && r.rule === 'bare' && KNOWN_IN_CLASSIC.has(r.text)
-      say(known ? notes : failures, (known ? '仅凭共同字词' : '') + '附上了不该给的摘要 ' + wrong.join('、'))
+      say(failures, '附上了不该给的摘要 ' + wrong.join('、'))
     }
-    if (!enhanced && KNOWN_IN_CLASSIC.has(r.text) && !wrong.length) say(failures, '已不再附错摘要，请从 KNOWN_IN_CLASSIC 移除')
     if (r.rule === 'due' && !r.details.includes(r.target)) say(failures, '应附目标摘要，得到 ' + (r.ids.join('、') || '静默'))
     if (r.rule === 'found' && !r.ids.includes(r.target)) missed.set(r.kind, [...(missed.get(r.kind) ?? []), r])
     if (enhanced && r.scored && !r.asked) say(failures, '没有送引擎打分')

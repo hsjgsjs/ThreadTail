@@ -1093,6 +1093,29 @@ function backsSubject(text, subject, note) {
   return rest.size < 3
 }
 
+/** A question may name the same object yet ask for an unrelated action.
+ * Look for a concrete request with no supporting words in the note. Require
+ * a shared title phrase and an unmentioned qualifier on the title as well.
+ * Leave paraphrases with no literal overlap to the ordinary ranker.
+ * @param {string} question Normalized, single task. @param {Note} note */
+function differentTask(question, note) {
+  const title = normalized(note.title)
+  if (question.includes(title)) return false
+  const task = /(?:怎么(?:样|才能)?|如何|能不能|可不可以|能否|可以|要不要|一般|哪个|需要|能(?=.{2,}吗)|要(?=.{1,}几))([^，,。.!?]{2,24})/.exec(question)?.[1]
+  if (!task || /^(?:办|解决|处理|修复|排查|恢复|弄好|改好|搞定)/.test(task)) return false
+  const shared = terms(question).filter(t => t && title.includes(t))
+  if (!shared.some(t => t && /^[\u3400-\u9fff]{2}$/.test(t))) return false
+  // A generic update to a product is still useful as a pointer. A
+  // specific different feature (playback vs. positioning) is not.
+  if (!titleNarrower(shared.join(''), title.replace(/(?:升级|改进|改版|更新|进展|优化)$/, ''))) return false
+  const evidence = visibleText(note) + '\n' + normalized(note.words ?? '')
+  const subject = new Set(shared.join(''))
+  const rest = [...tellingChars(task)].filter(c => !subject.has(c))
+  // One stray character (键盘 / 磁盘) does not explain a longer task.
+  const matched = rest.filter(c => evidence.includes(c)).length
+  return rest.length >= 2 && (matched === 0 || (rest.length >= 4 && matched === 1))
+}
+
 /** Whether a note's title specifies a narrower problem beyond the matched broad subject.
  * @param {string} subject @param {string} title */
 function titleNarrower(subject, title) {
@@ -1515,7 +1538,7 @@ async function exclude(state, id) {
 // Someone relays that a subject came up, without saying what about it: "客服在问店里发的券".
 // Such a line resembles every note on the subject. Any question, problem or wish in it counts as content.
 const RELAYED = /^[\u3400-\u9fff]{1,10}?(?:在问|来问|问起|问到|问了|又问|都问|提到|提起|提了|说起|聊到|聊起|打听)(.{1,24})$/
-const RELAYED_CONTENT = /[?？a-z0-9]|[不没无未别]|怎|什么|啥|如何|为何|哪|几|多|谁|吗|呢|能否|是否|可否|[错坏慢卡掉丢断乱崩漏满少超重缺晚迟]|失败|异常|问题|[要想帮给请把让改加做写查看]/i
+const RELAYED_CONTENT = /[?？a-z0-9]|[不没无未别]|怎|什么|啥|如何|为何|哪|几|多|谁|吗|呢|能否|是否|可否|又|仍然|总是|[错坏慢卡掉丢断乱崩漏满少超重缺晚迟]|失败|异常|问题|[要想帮给请把让改加做写查看]/i
 
 /** @param {string} text */
 function bareMention(text) {
@@ -2501,6 +2524,12 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   // when it is the only nearby result.
   const request = normalized(proseOf(said))
   const units = numberedEntities(request)
+  // Short references and a lone candidate can still warrant a title. An
+  // unrelated action never warrants details, even if the subject is a match.
+  const checkTask = !browse && !wide && !intent && status === null && request.length <= 48 &&
+    !PROJECT_CUE.test(request) && !PRIOR_BASIS.test(request) && !LIVE_OR_SYMPTOM.test(request) &&
+    !RELAYED.test(request) && !/[坏断乱崩掉]|黑屏|死机|失灵|总是|突然|反复|那次|当时|对比|比较|哪个更|差多少/.test(request)
+  const suppress = checkTask && semantic && !strict && notes.length > 1 && request.length >= 8
   const specific = !browse && !wide && !intent?.title
   /** @param {Note} n */
   const compatible = n => !specific || (!differentUnit(units, normalized(n.title), visibleText(n)) &&
@@ -2539,6 +2568,9 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
     }
   }
   chosen = dropContradicting(chosen)
+  // Reject after reranking. Removing a literal hit earlier could turn
+  // an unrelated runner-up into the only semantic match.
+  if (suppress) chosen = chosen.filter(n => !differentTask(request, n))
   let named = distinct(chosen).slice(0, follow ? 1 : max)
   const first = named[0]?.id || tentative
   if (!first) return
@@ -2551,8 +2583,9 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
     if (!live()) return
     // Never upgrade an already-seen pointer, use keywords, or bypass the
     // freshness checks in available(). Only the engine can authorize details.
-    const eligible = notes.filter(n => n.summaryText && !linkOf(state, sessionId, n.id) && compatible(n))
+    const eligible = notes.filter(n => n.summaryText && !linkOf(state, sessionId, n.id))
       .map(n => ({ ...n, summary: n.summaryText, words: '' }))
+      .filter(n => compatible(n) && !(checkTask && differentTask(request, n)))
     const extra = await refineFollow(rawInput, eligible, first, Math.min(2, max), started, live, state, !!tentative)
     if (!live()) return
     if (extra.length) {
@@ -2569,6 +2602,7 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   // matching summary clause when the title drifted and only the summary explains why it matched.
   /** @type {Row[]} */
   const rows = named.map((n) => {
+    if (checkTask && differentTask(request, n)) return { ...n, summary: '', faint: true }
     if (detailed || !(weak || follow || (!wide && !upheld(n, said, !!intent, notes, named)))) return n
     const cue = !fallback && !follow && !wide && !status ? summaryCue(n, allowedSummary.get(n.id) ?? '', said, notes, core ?? question) : ''
     return { ...n, summary: '', faint: true, ...(cue ? { cue } : {}) }

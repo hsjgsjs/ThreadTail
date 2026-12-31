@@ -55,17 +55,17 @@ test('the judge of the mixed project separates harm, loss and mere remarks', () 
   assert.equal(failures({ ...silent, ids: ['m2'] }, false), 0)
   assert.equal(failures({ ...silent, ids: ['m1'] }, false), 1)
   assert.equal(failures({ ...silent, ids: ['m2'], details: ['m2'] }, false), 1)
-  // Another matter: an ID is fine, a summary is not. What classic matching cannot know is excused there only.
+  // Another matter: an ID is fine, a summary is not.
   assert.equal(failures({ ids: ['m1'] }), 0)
   assert.equal(failures({ ids: ['m1'], details: ['m1'] }, false), 1)
-  assert.equal(failures({ text: '手机图片上传到云盘怎么备份', ids: ['m8'], details: ['m8'] }, false), 0)
+  assert.equal(failures({ text: '手机图片上传到云盘怎么备份', ids: ['m8'], details: ['m8'] }, false), 1)
   assert.equal(failures({ text: '手机图片上传到云盘怎么备份', ids: ['m8'], details: ['m8'] }), 1)
   // These were excused once and may not come back in either mode.
   for (const text of ['停机坪的维护费会影响机票价格吗', '客服话术培训请谁来讲']) {
     for (const enhanced of [false, true]) assert.equal(failures({ text, ids: ['m1'], details: ['m1'] }, enhanced), 1, text)
   }
-  // Once it is answered well, the excuse has to go.
-  assert.equal(failures({ text: '手机图片上传到云盘怎么备份', ids: ['m8'] }, false), 1)
+  // Titles alone stay acceptable in both modes.
+  assert.equal(failures({ text: '手机图片上传到云盘怎么备份', ids: ['m8'] }, false), 0)
   assert.equal(failures({ text: '手机图片上传到云盘怎么备份', ids: ['m8'] }), 0)
   assert.equal(failures({ rule: 'due', target: 'm1', ids: ['m1'] }), 1)
   assert.equal(failures({ rule: 'due', target: 'm1', ids: ['m1'], details: ['m1'] }), 0)
