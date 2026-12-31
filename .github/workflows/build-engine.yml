@@ -10,7 +10,7 @@ on:
       release_tag:
         description: 'Release tag. Must be "v" + native/VERSION'
         required: true
-        default: 'v2.1.0'
+        default: 'v2.1.1'
       publish_release:
         description: 'Create/update a DRAFT GitHub Release that is bound to the commit of this run'
         type: boolean

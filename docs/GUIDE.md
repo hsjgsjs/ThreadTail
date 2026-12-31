@@ -40,12 +40,12 @@ Requires **Kettu 0.1.109** or later. No project is selected on first install.
 
 ### Which Package to Install
 
-[GitHub Releases](https://github.com/hsjgsjs/ThreadTail/releases) lists both packages under v2.1.0. They share one internal name, so install only one:
+Choose one of the two v2.1.1 packages on [GitHub Releases](https://github.com/hsjgsjs/ThreadTail/releases). Both use the same internal name.
 
-- **`threadtail-2.1.0-native.zip` (native build):** Asks for `native` in addition to the five basic permissions, to run the optional on-device model. This is also the build meant for the Marketplace.
-- **`threadtail-1.9.7.zip` (classic build):** No `native` permission and no on-device model. Both packages use the same classic matching, summaries, and redaction.
+- **`threadtail-2.1.1-native.zip` (native build):** Asks for `native` in addition to the five basic permissions, to run the optional on-device model. This is also the build meant for the Marketplace.
+- **`threadtail-1.9.8.zip` (classic build):** No `native` permission and no on-device model. Both packages use the same classic matching, summaries, and redaction.
 
-Upgrading the native build from 2.0.0 requires no new permissions. When switching from classic to native, Kettu asks you to approve `native`. To stay on classic, install the classic ZIP and review your projects and settings.
+The native build requires no new permissions when upgrading from 2.1.0. Kettu reuses the installed 2.1.0 engine if it is intact. When switching from classic to native, Kettu asks you to approve `native`. To stay on classic, install the classic ZIP and review your projects and settings.
 
 ### Expanding history
 

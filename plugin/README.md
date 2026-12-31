@@ -7,6 +7,8 @@ Lightweight, project-scoped recent chat referencing for Kettu. ThreadTail runs q
 - **Short-term, separate from Memory:** Keeps up to 30 local notes per project for 14 days by default, never touches Kettu Memory, and can be cleared anytime.
 - **Opt-in per project:** Nothing is selected on install; disable **Write summaries** for titles only (zero light-model calls). Semantic matching is Chinese-only; English and technical terms match literally.
 
+Increasing the number of sessions or days to keep triggers a history scan at the next background wake or when you save your project selection. Projects saved without scan limits in older versions also get one scan. Existing summaries are preserved. New summaries may incur model charges if enabled.
+
 ### Quick Examples
 
 | Goal | Example |

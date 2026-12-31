@@ -44,6 +44,7 @@ test('only the exact tag of the native version is accepted, from an input as fro
   assert.throws(() => releaseTag({ GITHUB_REF_TYPE: 'tag', GITHUB_REF_NAME: 'v2.99.0' }), /native\/VERSION/)
   // The input is never pasted into a script, where the shell would read it as code.
   const workflow = text('.github/workflows/build-engine.yml')
+  assert.ok(workflow.includes(`default: '${TAG}'`), 'The manual release form must default to the current package tag')
   const uses = workflow.split('\n').filter(l => /inputs\.release_tag|github\.(ref_name|head_ref)/.test(l))
   assert.deepEqual(uses.map(l => l.trim()), ['TAG_INPUT: ${{ inputs.release_tag }}'])
 })
@@ -126,7 +127,7 @@ test('a release reuses the locked engine until its sources change, and never gue
 })
 
 test('the release notes say when the engine is an older one', () => {
-  assert.match(notes({ ...lockedEngine(), version: '2.0.0', programs: [] }), /沿用 v2\.0\.0[^]*still the one of v2\.0\.0/)
+  assert.match(notes({ ...lockedEngine(), version: '2.0.0', programs: [] }), /沿用 v2\.0\.0[^]*reuses the engine from v2\.0\.0/)
   assert.match(notes({ version: NATIVE_VERSION, source: null, programs: null }), /threadtail-rank-/)
 })
 

@@ -127,34 +127,34 @@ export function publishDraft({ repo, tag, sha, files, gh }) {
 
 /** @param {import('./engine.mjs').Engine} engine */
 const engineNotes = ({ version, programs }) => programs && version !== NATIVE_VERSION
-  ? { zh: `本机引擎沿用 v${version}，已经下载过该引擎的用户更新时无需再次下载，首次安装时由 Kettu 自动下载。`,
-    en: `The on-device engine is still the one of v${version}. Updates do not download it again if you already have it, and Kettu downloads it on a first install.` }
+  ? { zh: `原生增强版沿用 v${version} 的引擎。已安装的引擎文件完整时，升级无需重新下载。首次安装时由 Kettu 自动下载。`,
+    en: `This release reuses the engine from v${version}. Kettu downloads it on first install and skips the download on updates if the installed copy is intact.` }
   : { zh: 'Kettu 会自动下载对应的引擎，无需手动安装 `threadtail-rank-*`。',
     en: 'Kettu downloads the appropriate engine automatically. You can skip the `threadtail-rank-*` files.' }
 
-export const notes = (engine = lockedEngine()) => `### 冷启动与长问题匹配
+export const notes = (engine = lockedEngine()) => `### 扩大保留范围后，已勾选项目会补查旧会话
 
-- 增强模式会在本机保存已授权笔记的向量。引擎空闲退出后，下次提问可以复用已有向量，减少重复计算。首次建立缓存仍需时间。关闭增强模式会清除向量缓存。
-- 两个版本都减少了长问题因零散词语重合而带出的无关提示。增强模式超时后也会使用这套规则，可能漏掉部分换说法的提问。
+- 调高每项目保留数量或延长保留天数后，拾话狐会在下次后台唤醒或保存项目选择时补查历史。无需取消勾选。已有摘要会保留，已忘掉或标为临时的会话会跳过。
+- 旧版未记录读取范围的项目会在升级后补查一次。自动补写遵守当前设置和每日限额，可能产生模型费用。想手动补写旧会话，请在升级前将「给多少个旧会话补写摘要」设为 0。
 
-**两个安装包只选一个。** 从 2.0.0 原生增强版升级无需新增权限。
+**两个安装包只选一个。** 从上一版升级时，只要不从经典版切换到原生增强版，就无需新增权限。
 
 - **threadtail-${NATIVE_VERSION}-native.zip** 原生增强版，需授予 \`native\` 权限。本机语义模型默认关闭，支持 Linux x64/arm64、Apple 芯片的 Mac（macOS 14+）和 Windows x64。
-- **threadtail-${CLASSIC_VERSION}.zip** 经典版，包含相同的经典匹配改进，无需原生程序权限。
+- **threadtail-${CLASSIC_VERSION}.zip** 经典版，包含相同的历史补查修复，无需原生程序权限。
 
 ${engineNotes(engine).zh}macOS 引擎默认未经 Apple 公证，首次启动时可能被系统拦截。
 
 ---
 
-### Cold starts and long questions
+### Earlier chats now appear when you expand retention
 
-- Enhanced mode saves vectors for authorized notes on this device. It reuses them after the engine exits, reducing work on the next question. Building the initial cache still takes time. Turning off enhanced mode clears the cache.
-- Both builds reduce irrelevant suggestions from scattered word matches in long questions. When the engine times out, this stricter fallback can miss some paraphrases.
+- Increase the number of sessions or days to keep and ThreadTail checks selected projects again at the next background wake or when you save your selection. Existing summaries stay in place. Forgotten and temporary chats are skipped.
+- Projects saved without scan limits in older versions get one scan after the update. Automatic summaries follow your current settings and daily limit and may incur model charges. To handle earlier chats manually, set **Summaries for earlier sessions** to **0** before updating.
 
-**Install only one package.** Upgrading from the 2.0.0 native build requires no new permissions.
+**Install only one package.** Updating within the same edition requires no new permissions.
 
 - **threadtail-${NATIVE_VERSION}-native.zip** requires the \`native\` permission. The optional on-device model is off by default. It supports Linux x64/arm64, Apple Silicon Macs with macOS 14 or later, and Windows x64.
-- **threadtail-${CLASSIC_VERSION}.zip** includes the same classic matching improvements without the \`native\` permission.
+- **threadtail-${CLASSIC_VERSION}.zip** includes the same history fix without the \`native\` permission.
 
 ${engineNotes(engine).en} The macOS engine is not notarized by default, so macOS may block it on first launch.
 `
