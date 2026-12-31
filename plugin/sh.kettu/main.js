@@ -667,6 +667,23 @@ function terms(text) {
   return found
 }
 
+/** For a short Han query we only need the presence of its eligible pairs in
+ * each field. They have no aliases and a pair occurs iff the normalized field
+ * contains it. Include the semantic question as it can also ask about word
+ * frequency. Use the full tokenizer for identifiers, variants and long lists.
+ * @param {(string | null)[]} asked @param {string} [extra]
+ * @returns {typeof terms} */
+function fieldTerms(asked, extra = '') {
+  if (asked.length > 32 || extra.length > 100) return terms
+  const pairs = [...new Set(extra ? [...asked, ...terms(extra)] : asked)].filter(t => t !== null)
+  if (pairs.length > 24 || pairs.some(t => !/^[\u3400-\u9fff]{2}$/.test(t))) return terms
+  return text => {
+    if (!text) return []
+    const plain = text.normalize('NFKC').toLowerCase()
+    return pairs.filter(t => plain.includes(t))
+  }
+}
+
 // Index identifiers on the source side only. The owner keeps aliases from being
 // counted as several independent matches for a single token.
 const SUFFIXES = new Set('js ts jsx tsx css html json md txt py sql yaml yml xml sh com org net'.split(' '))
@@ -819,14 +836,16 @@ function shared(source, wanted, has, rare, owners, proof) {
  * are worth an ID then, but not a summary or a claim. A `casual` long question leaves them out.
  * Without a `question`, someone asks for old chats and every shared word counts.
  * @param {string} text @param {Note[]} notes @param {boolean} filterVague @param {boolean} casual @param {boolean} [follow]
- * @param {Question | null} [question]
+ * @param {Question | null} [question] @param {string} [semanticText]
  */
-function related(text, notes, filterVague, casual, follow = false, question = null) {
+function related(text, notes, filterVague, casual, follow = false, question = null, semanticText = text) {
+  const asked = terms(text)
+  const index = fieldTerms(asked, semanticText === text ? '' : semanticText)
   const known = notes.map((note) => {
     const source = [note.title, note.summary, note.words ?? ''].join('\n').normalize('NFKC').toLowerCase()
-    const title = new Set(terms(note.title))
-    const summary = new Set(terms(note.summary))
-    const all = new Set([...title, ...summary, ...terms(note.words ?? '')])
+    const title = new Set(index(note.title))
+    const summary = new Set(index(note.summary))
+    const all = new Set([...title, ...summary, ...index(note.words ?? '')])
     const owners = aliases(all)
     for (const alias of owners.keys()) all.add(alias)
     return { note, source, title, summary, all, owners }
@@ -839,7 +858,7 @@ function related(text, notes, filterVague, casual, follow = false, question = nu
   const rare = (/** @type {string} */ term) =>
     (!filterVague || !VAGUE.has(term)) && (spread.get(term) ?? 0) <= Math.max(twoNames && question?.names.has(term) ? 2 : 1, known.length * RARE)
   const frequent = (/** @type {string} */ term) => known.length >= 8 && (spread.get(term) ?? 0) > known.length * 0.6
-  const wanted = terms(text).map((term) => {
+  const wanted = asked.map((term) => {
     if (!term) return null
     const key = spread.has(term) ? term : variants(term).find(t => spread.has(t)) ?? term
     return frequent(key) ? null : key
@@ -863,6 +882,7 @@ function related(text, notes, filterVague, casual, follow = false, question = nu
   const proofFor = proofOf(text, question, spread)
   const onlyWhen = (/** @type {Set<string>} */ kept) => !!question && !filterVague && kept.size > 0 && onlyCircumstances([...kept])
   const found = known
+    .filter(({ all }) => query.some(term => all.has(term)))
     .map(({ note, source, title, summary, all, owners }) => {
       const proof = proofFor(note.title, source)
       const { count, telling, pairsOnly, subject, kept, refused } = shared(source, wanted, all, rare, owners, proof)
@@ -928,11 +948,13 @@ function related(text, notes, filterVague, casual, follow = false, question = nu
  * @param {Question | null} question
  */
 function followSummaryMatch(text, notes, semantic, started, question) {
+  const asked = terms(text)
+  const index = fieldTerms(asked)
   const known = notes.map((note) => {
     const summaryText = note.summaryText ?? ''
     const source = [note.title, summaryText].join('\n').normalize('NFKC').toLowerCase()
-    const title = new Set(terms(note.title))
-    const summary = new Set(terms(summaryText))
+    const title = new Set(index(note.title))
+    const summary = new Set(index(summaryText))
     const visible = new Set([...title, ...summary])
     const owners = aliases(visible)
     for (const alias of owners.keys()) visible.add(alias)
@@ -944,7 +966,7 @@ function followSummaryMatch(text, notes, semantic, started, question) {
   const rare = (/** @type {string} */ term) =>
     !VAGUE.has(term) && (spread.get(term) ?? 0) <= Math.max(1, known.length * RARE)
   const frequent = (/** @type {string} */ term) => known.length >= 8 && (spread.get(term) ?? 0) > known.length * 0.6
-  const wanted = terms(text).map((term) => {
+  const wanted = asked.map((term) => {
     if (!term) return null
     const key = spread.has(term) ? term : variants(term).find(t => spread.has(t)) ?? term
     return frequent(key) ? null : key
@@ -958,7 +980,7 @@ function followSummaryMatch(text, notes, semantic, started, question) {
   /** @type {{ note: Note, score: number }[]} */
   const candidates = []
   for (const { note, summaryText, source, title, summary, visible, owners } of known) {
-    if (!summaryText) continue
+    if (!summaryText || !query.some(term => visible.has(term))) continue
     const proof = proofFor(note.title, source)
     const hit = shared(source, wanted, visible, rare, owners, proof)
     if (hit.count < 3 || !hit.telling) continue
@@ -2467,7 +2489,9 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
     }
     if (!chosen.length) {
       // Someone who refers back or asks for old chats wants the candidates, however long the text.
-      const evidence = related(topic, notes, useSemantic || follow, !intent && !status && !browse, follow, question)
+      // Preserve final question marks that continuation parsing strips from a topic.
+      const semanticText = useSemantic ? core?.parted ? core.subject : proseOf(query.length > 100 ? query : topic) : topic
+      const evidence = related(topic, notes, useSemantic || follow, !intent && !status && !browse, follow, question, semanticText)
       const { sure, maybe, matches, firm } = evidence
       spent = evidence.spent
       for (const n of matches.keys()) lexicalWeak.add(n.id)
@@ -2496,8 +2520,6 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
       } else if (!strict && !sure.length) {
         // A named subject never falls back to the latest unrelated session.
         weak = true
-        // Preserve final question marks that continuation parsing strips from a topic.
-        const semanticText = core?.parted ? core.subject : proseOf(query.length > 100 ? query : topic)
         chosen = useSemantic ? semanticMatches(semanticText, notes, evidence, started, state, intent || status ? null : { doubtful })
           .filter(n => matches.has(n) || standsAlone(core, n, state.notes[n.id], evidence.spent.get(n.id))) : maybe
         // A single Chinese pair in a longer status topic ("乱码" in "表格乱码")
