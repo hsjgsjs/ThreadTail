@@ -152,7 +152,7 @@ Each platform archive contains LICENSE.bge, LICENSE.json, LICENSE.onnxruntime an
       [
         [
           '- **Opt-in per project:**',
-          '- **Opt-in per project & two modes:** Nothing is selected on install; disable **Write summaries** for titles only. Includes an optional 23 MB on-device Chinese semantic model (~50 MB RAM, off by default, switchable anytime on the home page) for stronger Chinese paraphrase and title-only recall. English and technical terms match literally.',
+          '- **Opt-in per project & two modes:** Nothing is selected on install; disable **Write summaries** for titles only. Includes an optional 23 MB on-device Chinese semantic model (~50 MB RAM, off by default, switchable anytime on the home page) for stronger Chinese paraphrase and title-only recall. Detailed follow-ups are off by default. Enabling them can send up to two matched chats with summaries to the current model. English and technical terms match literally.',
         ],
         [
           '- **Permissions:**',
@@ -165,7 +165,7 @@ Each platform archive contains LICENSE.bge, LICENSE.json, LICENSE.onnxruntime an
       [
         [
           '- **本机匹配，按项目开启**',
-          '- **双模式本机匹配，按项目开启**：默认不勾选任何项目；支持关闭「生成摘要」仅用标题匹配。内置可选 23 MB 本地中文语义模型（默认关闭、0 内存，首页随时一键切换，开启约占 50 MB 内存），可提升中文口语换说法与纯标题召回（如旧会话《登录接口限流》，直接问「接口老是被人刷怎么办」也能命中）。英文与技术词仍按字面匹配。',
+          '- **双模式本机匹配，按项目开启**：默认不勾选任何项目；支持关闭「生成摘要」仅用标题匹配。内置可选 23 MB 本地中文语义模型（默认关闭、0 内存，首页随时一键切换，开启约占 50 MB 内存），可提升中文口语换说法与纯标题召回（如旧会话《登录接口限流》，直接问「接口老是被人刷怎么办」也能命中）。追问详情默认关闭，开启后可把最多两条匹配来源及摘要发给当前模型。英文与技术词仍按字面匹配。',
         ],
         [
           '- **权限边界**',

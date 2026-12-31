@@ -14,6 +14,8 @@ Increasing the number of sessions or days to keep triggers a history scan at the
 | Goal | Example |
 |---|---|
 | Mention a recent topic | `The CSV export broke again—can we check how we fixed it?` |
+| Reuse an earlier format | `Use our agreed Expo Badge field list to generate sample records.` |
+| Compare two records | `How do Spring Expo and Autumn Expo count registrations?` |
 | Ask status / resume | `How is Redis going?` / `Resume yesterday’s Redis chat` |
 | Refer to a chat mid-thread | `Resume the Redis discussion` |
 | Search wider on demand | `[recall] yesterday` (any regular turn) |

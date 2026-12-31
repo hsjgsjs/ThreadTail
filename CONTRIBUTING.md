@@ -4,7 +4,7 @@
 
 | 目录 | 内容 |
 | --- | --- |
-| `plugin/` | 经典版，可直接加载，含隐藏的 `.kettu/listing.json`。**不是商店提交的 2.1.1 原生包** |
+| `plugin/` | 经典版，可直接加载，含隐藏的 `.kettu/listing.json`。**不是商店提交的 2.2.0 原生包** |
 | `native/` | 可选本机语义引擎的源码、排序脚本、固定输入哈希，以及原生版版本号 `VERSION` |
 | `plugin/sh.kettu/main.js` | 召回、摘要、设置及页面逻辑。末尾是静态汉字向量表 |
 | `test/` | 基于模拟会话的回归测试 |
@@ -18,6 +18,8 @@
 ```sh
 node --test
 node dev/eval.mjs --check   # 经典模式
+node dev/eval.mjs --quality
+node dev/eval.mjs --context dev --errors
 python3 dev/build-zh.py --check
 node dev/continuity.mjs
 node dev/everyday.mjs
@@ -49,8 +51,8 @@ node dev/long-questions.mjs
 
 | 安装包 | 版本来源 | 当前候选 | 用途 |
 | --- | --- | --- | --- |
-| `threadtail-<版本>-native.zip` | `native/VERSION` | 2.1.1 | 商店上架，含 `native` 权限和四个平台的引擎链接 |
-| `threadtail-<版本>.zip` | `plugin/plugin.json` | 1.9.8 | 不含 `native` 权限的经典版，供不愿授权的用户手动安装 |
+| `threadtail-<版本>-native.zip` | `native/VERSION` | 2.2.0 | 商店上架，含 `native` 权限和四个平台的引擎链接 |
+| `threadtail-<版本>.zip` | `plugin/plugin.json` | 1.9.9 | 不含 `native` 权限的经典版，供不愿授权的用户手动安装 |
 
 Kettu 只按版本号判断新旧，两个包的内部名称又都是 `threadtail`。因此两者不能同号，经典版必须低于原生版，也不能沿用已经发布过的 1.9.5。`dev/release.mjs` 会检查这些条件。
 
@@ -73,20 +75,20 @@ Kettu 只按版本号判断新旧，两个包的内部名称又都是 `threadtai
 1. 核对两处版本号和权限，更新版本记录、插件中英文说明和商店信息，确认上游许可证齐全。保留内部名称 `threadtail`。
 2. 运行上面的离线检查，再用真实引擎运行 `--enhanced --check`。
 3. 推送通过检查的提交，等待 `Check ThreadTail` 通过。
-4. 推送标签 `v2.1.1`（即 `v` 加 `native/VERSION`），或手动运行 `Build On-Device Engine` 并勾选 `publish_release`。工作流会构建四个平台的引擎，或下载并核对已锁定的引擎，然后组装并校验两个包，再填充一份**草稿** Release。沿用引擎时，草稿里不含引擎文件。以下情况会直接停止，不改动已有文件：标签格式或版本不符，标签或草稿指向其他提交，Release 已经公开，草稿里有本次构建没有的附件。
+4. 推送标签 `v2.2.0`（即 `v` 加 `native/VERSION`），或手动运行 `Build On-Device Engine` 并勾选 `publish_release`。工作流会构建四个平台的引擎，或下载并核对已锁定的引擎，然后组装并校验两个包，再填充一份**草稿** Release。沿用引擎时，草稿里不含引擎文件。以下情况会直接停止，不改动已有文件：标签格式或版本不符，标签或草稿指向其他提交，Release 已经公开，草稿里有本次构建没有的附件。
 
    同一提交可以重跑，例如上传中断之后。这时草稿里的同名附件会全部换成本次构建的文件，包内哈希与引擎保持一致。提交不同则一律拒绝，请先删除旧草稿。多余附件不会自动删除，请人工确认来源后移除，再重跑。
 5. 下载草稿中的文件，核对 `SHA256SUMS.txt`，并确认要提交给商店的包：
 
    ```sh
    node dev/engine.mjs fetch <引擎归档所在目录>   # 仅沿用引擎时需要
-   node dev/release.mjs verify native threadtail-2.1.1-native.zip <引擎归档所在目录>
-   node dev/release.mjs verify classic threadtail-1.9.8.zip
+   node dev/release.mjs verify native threadtail-2.2.0-native.zip <引擎归档所在目录>
+   node dev/release.mjs verify classic threadtail-1.9.9.zip
    ```
 
 6. 从干净环境试装两个包，核验默认选项、权限提示、反馈入口和多语言展示。在真实的 macOS 上确认首次启动与系统放行，CI 无法代替这一步。
 7. 公开草稿 Release。本次构建了新引擎时，原生包的清单引用其中的引擎文件，公开之前 Kettu 无法下载；公开后请按[引擎版本](#引擎版本)锁定它。公开后不要替换其中任何文件，需要修改时请提高版本号。
-8. 在 Kettu 的「市场 → 发布」选择「文件夹或 .zip」，提交第 5 步验证过的 `threadtail-2.1.1-native.zip`，并在预览中确认版本为 **2.1.1**、权限包含 `native`、列出四个平台。**不要选择 GitHub 仓库中的 `plugin/` 文件夹**，那是经典版。提交前可对解压后的目录运行 Kettu 的 `marketplace_check`。详见 [Kettu 发布指南](https://www.kettu.sh/zh-CN/docs/marketplace/publishing/)。
+8. 在 Kettu 的「市场 → 发布」选择「文件夹或 .zip」，提交第 5 步验证过的 `threadtail-2.2.0-native.zip`，并在预览中确认版本为 **2.2.0**、权限包含 `native`、列出四个平台。**不要选择 GitHub 仓库中的 `plugin/` 文件夹**，那是经典版。提交前可对解压后的目录运行 Kettu 的 `marketplace_check`。详见 [Kettu 发布指南](https://www.kettu.sh/zh-CN/docs/marketplace/publishing/)。
 9. 在 Release 说明和反馈回复中提醒用户，从经典版切换到原生增强版需要同意 `native` 权限。选择保留经典版时，可手动安装新版经典包。
 
 工作流不会公开 Release，也不会向 Kettu 提交版本。macOS 引擎默认没有 Developer ID 签名和公证，首次启动会被系统拦截一次，发布说明中应如实写明。

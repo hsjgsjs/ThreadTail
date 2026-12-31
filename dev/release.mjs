@@ -132,29 +132,31 @@ const engineNotes = ({ version, programs }) => programs && version !== NATIVE_VE
   : { zh: 'Kettu 会自动下载对应的引擎，无需手动安装 `threadtail-rank-*`。',
     en: 'Kettu downloads the appropriate engine automatically. You can skip the `threadtail-rank-*` files.' }
 
-export const notes = (engine = lockedEngine()) => `### 扩大保留范围后，已勾选项目会补查旧会话
+export const notes = (engine = lockedEngine()) => `### 减少无关提示，按需开启追问详情
 
-- 调高每项目保留数量或延长保留天数后，拾话狐会在下次后台唤醒或保存项目选择时补查历史。无需取消勾选。已有摘要会保留，已忘掉或标为临时的会话会跳过。
-- 旧版未记录读取范围的项目会在升级后补查一次。自动补写遵守当前设置和每日限额，可能产生模型费用。想手动补写旧会话，请在升级前将「给多少个旧会话补写摘要」设为 0。
+- 两个版本都会区分独立计算、模拟示例和需要旧约定的任务，并核对编号、版本和相似标题。比较多个对象时请分别写出名称。
+- 中文短问题减少了分词开销，也修复了笔记包含大量不同汉字时的插件退出错误。
+- 原生版可单独开启「增强模式下的追问详情」。默认关闭。开启后，中文追问在本地匹配通过时可向当前模型发送最多两条旧会话的标题、ID 和摘要。需要同时开启本地增强、中途召回、生成摘要和使用已有摘要，并关闭严格字面匹配。
 
 **两个安装包只选一个。** 从上一版升级时，只要不从经典版切换到原生增强版，就无需新增权限。
 
 - **threadtail-${NATIVE_VERSION}-native.zip** 原生增强版，需授予 \`native\` 权限。本机语义模型默认关闭，支持 Linux x64/arm64、Apple 芯片的 Mac（macOS 14+）和 Windows x64。
-- **threadtail-${CLASSIC_VERSION}.zip** 经典版，包含相同的历史补查修复，无需原生程序权限。
+- **threadtail-${CLASSIC_VERSION}.zip** 经典版，包含语境识别和来源筛选改进，无需原生程序权限。
 
 ${engineNotes(engine).zh}macOS 引擎默认未经 Apple 公证，首次启动时可能被系统拦截。
 
 ---
 
-### Earlier chats now appear when you expand retention
+### Fewer unrelated hints and optional summaries on follow-ups
 
-- Increase the number of sessions or days to keep and ThreadTail checks selected projects again at the next background wake or when you save your selection. Existing summaries stay in place. Forgotten and temporary chats are skipped.
-- Projects saved without scan limits in older versions get one scan after the update. Automatic summaries follow your current settings and daily limit and may incur model charges. To handle earlier chats manually, set **Summaries for earlier sessions** to **0** before updating.
+- Both editions distinguish self-contained requests from tasks that rely on earlier decisions. They check identifiers, product versions and similar titles. Name both subjects when comparing records.
+- Short Chinese queries use less work per note. Fixed a shutdown error in projects with many distinct Chinese characters.
+- Detailed follow-ups are off by default in the native edition. If enabled, Chinese follow-ups can send up to two matching titles, IDs and summaries to the current model after local verification. This requires local enhancement, follow-ups and both summary settings, with strict matching off.
 
 **Install only one package.** Updating within the same edition requires no new permissions.
 
 - **threadtail-${NATIVE_VERSION}-native.zip** requires the \`native\` permission. The optional on-device model is off by default. It supports Linux x64/arm64, Apple Silicon Macs with macOS 14 or later, and Windows x64.
-- **threadtail-${CLASSIC_VERSION}.zip** includes the same history fix without the \`native\` permission.
+- **threadtail-${CLASSIC_VERSION}.zip** includes the context and source filtering improvements without the \`native\` permission.
 
 ${engineNotes(engine).en} The macOS engine is not notarized by default, so macOS may block it on first launch.
 `
