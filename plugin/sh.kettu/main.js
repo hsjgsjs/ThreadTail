@@ -1520,52 +1520,49 @@ const SOFT_SEPARATE = /换个思路|(?:^|[，,。！？!?\s])(?:从零开始|从
 const PROJECT_CUE = /我们|咱们|我(?:们)?的|线上|我们后台|咱们后台|从后台|后台导出|后台服务|刚才|之前|上次|上回|又|还(?:是|没|在)|报错|出错|失败|崩溃|乱码|丢行|变慢|很慢|卡死|卡顿|打不开|连不上|收不到|卖超|变红|掉线|失效|被刷|死锁|超时|漏洞|上线|改回去|跳错|没生效|全表扫描|没翻完|退回|偏色|空白页/
 const GENERAL_ASK = /(?:^|[，,。！？!?\s])(?:请)?(?:解释一下|介绍一下|科普一下|通俗(?:讲|解释)|想了解一下|从原理上说|什么是|写一个(?:匹配|验证|校验)[^，,。！？!?\n]{1,20}的正则|把这(?:段|句)[^，,。！？!?\n]{0,6}翻译成|写一(?:条|句|段)(?:给[^，,。！？!?\n]{1,12}的)?(?:提示语|标语|文案|祝词)[：:])|(?:(?:一般)?是做什么的|是什么原理|有什么(?:区别|不同|差别)|区别是什么|是什么规则|(?:怎么|如何)转义|一般(?:记录|包含|有)哪些(?:字段|类型|方法|参数)|教程里怎么(?:解释|说|写)|为什么(?:大多|一般|通常|普遍)|法定(?:放几天假|节假日|假期)|一天睡多少小时|(?:多少|几)[^，,。！？!?\n]{1,6}算正常)/i
 const PLACEHOLDER_ASK = /(?:(?:先|暂|暂时)留空|等我自己填|(?:别|不要|不用|先不)(?:放|填|写|带)具体(?:数字|数值|数据|参数))/
-const MATH_ASK = /(?:相对)?(?:降幅|涨幅|增长率|减少率|百分比|百分之几|上座率|占比)|(?:是多少|是几|差几|要加多少|需要多少|(?:一共|总共|合计)[\u3400-\u9fff]{0,2}(?:多少|几))[\u3400-\u9fff]{0,4}[？?]?$|换算成?|只要算式|打[一二三四五六七八九十\d.]+折/
+const MATH_ASK = /(?:相对)?(?:降幅|涨幅|增幅|减幅|增长率|减少率|百分比|百分之几|上座率|占比)|(?:是多少|是几|差几|要加多少|需要多少|(?:一共|总共|合计|共收|共计)[\u3400-\u9fff]{0,2}(?:多少|几))[\u3400-\u9fff]{0,4}[？?]?$|换算成?|只要算式|打[一二三四五六七八九十\d.]+折/
 const DATE_SPAN_ASK = /\d+\s*月\s*\d+\s*[日号]\s*(?:到|至|~|-)\s*\d+\s*月\s*\d+\s*[日号][^，,。！？!?\n]{0,8}(?:隔了?|差|有|共)几[天周个月]/
 const LIVE_OR_SYMPTOM = /实测|核定|现状|目前|现在|漏|缺|错|慢|卡|少了|少打|少印|少收|多出|对不上|不符|异常|崩|超时|丢/
 const HOWTO_ASK = /(?:怎么|如何)(?:设置|配置|转义|处理|使用|写)|是什么规则|哪些字段/
 
-/** Pure arithmetic, date-span or unit conversion whose inputs are already supplied in the question.
+// A template, an agreed rate or a decision may still be needed to generate
+// fictional values. Only remove a veto here. The ordinary matcher, disclosure
+// settings and refusal checks still apply.
+const PRIOR_BASIS = /(?:按(?:照)?|依照|照|基于|参考|用)(?:我们|咱们)?(?:已经?)?(?:约定|商定|定稿|敲定|确认|谈妥|定好|说好|谈好|选好|定下|既定|原有|原来|现有|之前|上次|最近|已定)|沿用|复用/
+const NEGATED_REUSE = /(?:不要|不用|不再|别|无需|不|勿)(?:再)?(?:沿用|复用|参考|基于|照搬|用|按(?:照)?)/g
+const FICTION = /(?:完全|纯属|纯粹|全部)虚构|随(?:便|意)(?:编|填|造)|(?:数据|数值|内容)[^，,。！？!?\n]{0,4}(?:编造|虚构|随机生成)/
+const MOCK_DATA = /(?:做|写|画|生成|造|设计|搭建|用|填|放)[^，,。！？!?\n]{0,24}(?:模拟|示例|假|虚构|占位|随机|mock)[\u3400-\u9fff a-z0-9_-]{0,8}数据/i
+
+/** Arithmetic whose inputs are already in the question. Identifiers and
+ * years name records to look up. Quantities alone do not specify a tariff.
  * @param {string} prose */
 function standaloneCalculation(prose) {
-  if (prose.length > 100 || PROJECT_CUE.test(prose) || HISTORY.test(prose) || LIVE_OR_SYMPTOM.test(prose)) return false
+  if (prose.length > 100 || PROJECT_CUE.test(prose) || LIVE_OR_SYMPTOM.test(prose)) return false
   if (DATE_SPAN_ASK.test(prose)) return true
   if (!MATH_ASK.test(prose)) return false
-  const stripped = prose
+  const stripped = prose.normalize('NFKC')
     .replace(/\b\d{4}-\d{1,2}-\d{1,2}\b/g, ' ')
+    .replace(/(?<![\d.])(?:19|20)\d\d\s*(?:年|(?=(?:到|至|和|与|、|的|[-~]|$)))/g, ' ')
     .replace(/\d+\s*月(?:\s*\d+\s*[日号]?|\s*[上中下]旬)/g, ' ')
     .replace(/[a-z][a-z+#]*\s*v?\d+(?:\.\d+)*/gi, ' ')
-    .replace(/\bv\d+(?:\.\d+)*/gi, ' ')
     .replace(/(?<![\d.])\d+\s*号[机楼线店仓库炉棚厅车柜区室座馆站组队班]/g, ' ')
+  if (/报价|计费|收费|价格|费用|租金|费率|折扣/.test(prose) && !/\d\s*(?:元|块|分钱|%|折)/.test(stripped)) return false
   const digits = stripped.match(/\d+(?:\.\d+)?/g) ?? []
   const multipliers = stripped.match(/打[一二三四五六七八九十]+折|对折|一半|两倍|三倍|翻倍/g) ?? []
   return digits.length + multipliers.length >= 2
 }
 
-/** Whether a message explicitly asks to leave a value blank or placeholder rather than fill history.
- * @param {string} text */
-function placeholderAsk(text) {
-  const prose = proseOf(text)
-  return PLACEHOLDER_ASK.test(prose) && !HISTORY.test(prose) &&
-    !/(?:按|用|参考)(?:我们|之前|上次|最近)/.test(prose)
-}
-
 /** @param {string} text */
 function skipAutomatic(text) {
   const prose = proseOf(text)
-  if (SEPARATE_WORK.test(prose) || placeholderAsk(prose) || standaloneCalculation(prose) || sampleTask(prose)) return true
-  if ((TOPIC_SWITCH.test(prose) || GENERAL_ASK.test(prose) || SOFT_SEPARATE.test(prose)) && !PROJECT_CUE.test(prose)) return true
-  return false
-}
-
-/** A mock-up can repeat a title just as an example. Explicit reuse is different; negated reuse stays silent.
- * @param {string} text */
-function sampleTask(text) {
-  const prose = proseOf(text)
-  const hasMock = /(?:做|写|画|生成|造|设计|搭建)[^，,。！？!?\n]{0,24}(?:模拟|示例|假|虚构|占位|mock)[\u3400-\u9fff a-z0-9_-]{0,8}数据|(?:用|填|放|造)(?:点|一些|一组|一批|一份)?(?:模拟|示例|假|虚构|占位|mock)[\u3400-\u9fff a-z0-9_-]{0,8}数据/i.test(prose)
-  if (!hasMock || PROJECT_CUE.test(prose) || HISTORY.test(prose)) return false
-  const withoutNegated = prose.replace(/(?:不要|不用|不再|别|无需|不|勿)(?:再)?(?:沿用|复用|参考|基于|照搬)/g, ' ')
-  return !/(?:沿用|复用|参考|基于|原来|现有|接着)/.test(withoutNegated)
+  if (SEPARATE_WORK.test(prose)) return true
+  const positive = prose.replace(NEGATED_REUSE, ' ')
+  if (HISTORY.test(positive) || PRIOR_BASIS.test(positive)) return false
+  if (PLACEHOLDER_ASK.test(prose) || standaloneCalculation(prose)) return true
+  if (PROJECT_CUE.test(prose)) return false
+  if (FICTION.test(prose) || MOCK_DATA.test(prose)) return true
+  return TOPIC_SWITCH.test(prose) || GENERAL_ASK.test(prose) || SOFT_SEPARATE.test(prose) ||
+    /(?:全新|从头|重新)[^。！？!?\n]{0,24}(?:随意发挥|自由发挥)|(?:跟|和|与)(?:这次|本次|当前)[^，,。！？!?\n]{0,8}无关/.test(prose)
 }
 
 const QUOTED = /「([^」\n]+)」|“([^”\n]+)”|"([^"\n]+)"/
@@ -2284,9 +2281,11 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
     follow ? on('followUp', true) : false,
   ])
   if (!attach || (follow && (!adaptive || !allowFollow)) || preferenceRevision !== revision) return
-  // Default follow-ups use summaries for title-aligned matching only.
-  if (localVectors && adaptive && semantic && !strict && !intent && !browse && !follow && zh &&
-      !progressTopic(query) && !skipAutomatic(query)) {
+  // Independent work needs neither a session listing nor vector preparation.
+  const status = !follow && !intent && adaptive && !strict && !browse ? progressTopic(query) : null
+  const wide = !intent && !strict && (!adaptive || browse)
+  if (!browse && !intent && status === null && !wide && skipAutomatic(query)) return
+  if (localVectors && adaptive && semantic && !strict && !intent && !browse && !follow && zh && status === null) {
     const mask = 1 | (summaries && show ? 2 : 0) | (summaries && keywords ? 4 : 0)
     localVectors.prepare(state, project, sessionId, mask, revision)
   }
@@ -2309,7 +2308,6 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
     })
   }
   if (!notes.length) return
-  const status = !follow && !intent && adaptive && !strict && !browse ? progressTopic(query) : null
   const topic = status || intent?.topic || query
   // Someone who browses or says "继续影响评估" wants old chats, whatever word they share. "上次地震有啥影响吗"
   // names a subject, which has to match there too. Names in it are looked up below.
@@ -2334,9 +2332,6 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
   const spoken = intent || status ? topic : focus(query)
   const core = intent ? null : spoken !== topic && spoken.length <= 100 ? dissect(proseOf(spoken)) : question
   const recent = notes.filter((note) => note.at >= started - RECENT)
-  const wide = !intent && !strict && (!adaptive || browse)
-  if (!browse && !intent && !status && !wide && skipAutomatic(query)) return
-  if (follow && !intent && placeholderAsk(query)) return
   const useSemantic = semantic && adaptive && !strict && !browse && !follow
   /** @type {Map<string, string>} */
   let spent = new Map()

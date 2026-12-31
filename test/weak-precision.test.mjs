@@ -533,3 +533,35 @@ test('a Chinese-only model does not drop the only candidate covering a second as
   const redisScores = judge((_, d) => d.startsWith('Redis 连接池') ? 0.72 : d.startsWith('Redis 排行榜') ? 0.49 : 0.48)
   assert.deepEqual(await idsOf(twoRedis, 'Redis 连接怎么查', { engine: redisScores }), ['r1'])
 })
+
+test('measurements supply operands, reporting periods and quantities may still need old records', async () => {
+  const notes = [
+    note('stat', '游客回访比例', '游客回访比例2022年是15%，2023年是19%。'),
+    note('price', '包车计费标准', '包车计费标准按人数和出发时间计算。'), ...works,
+  ]
+  for (const engine of [null, drawn]) {
+    for (const text of ['2022年和2023年游客回访比例各是多少？', '游客回访比例从2022到2023的增幅是多少？']) {
+      assert.deepEqual(await idsOf(notes, text, { engine }), ['stat'])
+    }
+    assert.deepEqual(await idsOf(notes, '包车计费标准，8人和15人分别是多少？', { engine }), ['price'])
+    for (const text of ['游客回访比例从15%到19%增幅是多少？', '包车计费标准每人50元，8人共收多少钱？']) {
+      const { ids, sent } = await ask(notes, text, { engine })
+      assert.deepEqual(ids, [])
+      if (engine) assert.deepEqual(sent, [])
+    }
+  }
+})
+
+test('sample values may need an agreed template, and a refusal still wins', async () => {
+  const notes = [note('form', '设备巡检记录格式', '设备巡检记录格式要列出序列号。'), ...works]
+  for (const engine of [null, drawn]) {
+    for (const text of ['按定好的设备巡检记录格式生成一组假数据', '沿用设备巡检记录格式，序列号先留空']) {
+      assert.deepEqual(await idsOf(notes, text, { engine }), ['form'])
+    }
+    for (const text of ['按定好的设备巡检记录格式生成假数据，不要参考历史会话',
+      '不沿用设备巡检记录格式，数据随便编', '用设备巡检记录格式写一个完全虚构的对话',
+      '给我一份全新的设备巡检记录格式，自由发挥']) {
+      assert.deepEqual(await idsOf(notes, text, { engine }), [], text)
+    }
+  }
+})
