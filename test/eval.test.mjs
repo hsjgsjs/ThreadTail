@@ -232,3 +232,25 @@ test('context facts must occur on the right source line and unwanted excerpts co
   assert.equal(measureContext(row, {}).noise, true)
   assert.throws(() => measureContext({ ...row, hint: '' }, wanted))
 })
+
+test('context regressions protect the same sources and facts without treating classic titles as summaries', async () => {
+  const { contextRegressions } = await import('../dev/eval/context.mjs')
+  const cli = fileURLToPath(new URL('../dev/eval.mjs', import.meta.url))
+  const report = JSON.parse(execFileSync(process.execPath, [cli, '--context', 'dev', '--json'], { encoding: 'utf8' }))
+  assert.equal(report.need, 10)
+  assert.equal(report.quiet, 10)
+  assert.equal(report.scored, 0)
+  assert.deepEqual(contextRegressions(report, false), [])
+  assert.throws(() => contextRegressions({ ...report, split: 'holdout' }, false))
+
+  const row = report.rows.find(r => r.later && r.complete)
+  const failed = (change, enhanced = false) =>
+    contextRegressions({ split: 'dev', rows: [{ ...row, ...change }] }, enhanced).length
+  assert.equal(failed({ details: row.ids }), 1)
+  assert.equal(failed({ cues: row.ids }), 1)
+  assert.equal(failed({ complete: false }), 1)
+  assert.equal(failed({ targets: [], noise: true }), 1)
+  assert.equal(failed({ facts: true }, true), 1)
+  assert.equal(failed({ scored: true }, true), 1)
+  assert.equal(failed({ facts: true, scored: true }, true), 0)
+})

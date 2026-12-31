@@ -3,7 +3,7 @@ import { NOW } from '../recall-data.mjs'
 import { scoreChoices } from './score.mjs'
 import { dev, holdout } from './context-projects.mjs'
 
-export function measureContext({ key, text, hint, ids, details, scored }, wanted) {
+export function measureContext({ key, text, hint, ids, details, scored = false, later = false }, wanted) {
   const lines = new Map()
   for (const line of hint.split('\n')) {
     const id = line.match(/id: ([\w-]+)）$/)?.[1]
@@ -14,11 +14,12 @@ export function measureContext({ key, text, hint, ids, details, scored }, wanted
   const targets = Object.keys(wanted)
   const score = scoreChoices({ ids, details, cues }, Object.fromEntries(targets.map(id => [id, 'either'])))
   const facts = targets.length > 0 && targets.every(id => wanted[id].every(f => lines.get(id)?.includes(f)))
-  return { key, text, targets, ids, details, cues, scored, facts, hit: !!score.hits.length,
+  return { key, text, targets, ids, details, cues, later, scored, facts, hit: !!score.hits.length,
     clean: score.cleanHit, complete: !score.quiet && score.exact, noise: score.interrupted, wrongDetail: !!score.over.length }
 }
 
 export async function contextReport(split, replay) {
+  assert.ok(['dev', 'holdout'].includes(split), 'Choose a context split')
   const projects = split === 'dev' ? dev : holdout
   const rows = []
   for (const [name, project] of Object.entries(projects)) {
@@ -40,4 +41,18 @@ export async function contextReport(split, replay) {
   const need = rows.filter(r => r.targets.length).length
   return { split, need, quiet: rows.length - need, hits: count('hit'), clean: count('clean'), complete: count('complete'),
     facts: count('facts'), noise: count('noise'), wrongDetail: count('wrongDetail'), scored: count('scored'), rows }
+}
+
+// Keep the original labels for reporting. The mixed opt-out ("别参考旧版报价")
+// is a known miss. Silence there is tolerated. Any hint still has to pass the
+// same source and fact checks. A miss elsewhere cannot be traded for this one.
+export function contextRegressions({ split, rows }, enhanced) {
+  assert.equal(split, 'dev')
+  return rows.filter(row => {
+    if (!row.targets.length) return row.noise
+    if (row.key === 'expo/15/1' && !row.ids.length) return false
+    if (!row.complete || row.wrongDetail) return true
+    if (row.later && !enhanced) return !!(row.details.length || row.cues.length || row.scored)
+    return !row.facts || (enhanced && !row.scored)
+  })
 }

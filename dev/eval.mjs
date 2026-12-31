@@ -182,6 +182,14 @@ if (values.context) {
 } else if (values.quality) {
   let failed = values.record ? 0 : printQuality(await ask(mixed, false), false)
   if (!values.record) failed += await checkPuzzles()
+  if (!values.record) {
+    const { contextReport, contextRegressions } = await import('./eval/context.mjs')
+    const report = await contextReport('dev', replay)
+    const regressions = contextRegressions(report, !!engine)
+    console.log(`语境开发组 · 来源齐全且无多带 ${report.complete}/${report.need}，事实齐全 ${report.facts}，误提示 ${report.noise}/${report.quiet}，错附详情 ${report.wrongDetail}`)
+    for (const r of regressions) console.error('  失败', r.key, r.text, r.ids, r.details, r.cues, '增强打分', r.scored)
+    failed += regressions.length
+  }
   if (engine) {
     const cold = await import('./eval/cold-chats.mjs')
     // The engine's own opinion, whatever the plugin made of it.
