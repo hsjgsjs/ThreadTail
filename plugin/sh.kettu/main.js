@@ -1006,33 +1006,23 @@ const HAN_SKIP = new Set(
   '的了吗呢吧啊呀嘛哦是我你您他她它这那哪有在和与就都也还很太再把被给让到对从会能要想请为以及或个些么什怎帮下里上' +
   '跟更该看一又得没过多不说做来总只先去用谁样次应好点可几才最讲问写各刚当之后像办改何着',
 )
-/** @type {Map<string, Int8Array>} */
-const decoded = new Map()
+// A fixed 54 KiB index on first use. Keeping thousands of decoded arrays in
+// QuickJS can cause a failure during shutdown. The per-note sums stay cached.
+/** @type {Uint16Array | undefined} */
+let hanRows
 
-/** Binary search avoids allocating thousands of strings when a plugin starts.
+/** One-based row number or zero for characters outside the vocabulary.
  * @param {string} c */
-function characterVector(c) {
-  const cached = decoded.get(c)
-  if (cached) return cached
-  let lo = 0
-  let hi = (HAN_TABLE.length + 1) / HAN_STRIDE
-  while (lo < hi) {
-    const mid = (lo + hi) >>> 1
-    const start = mid * HAN_STRIDE
-    const key = HAN_TABLE[start]
-    if (key < c) lo = mid + 1
-    else if (key > c) hi = mid
-    else {
-      const row = new Int8Array(HAN_DIM)
-      for (let i = 0; i < HAN_DIM; i += 2) {
-        const packed = HAN_TABLE.charCodeAt(start + 1 + (i >> 1)) - 35
-        row[i] = (packed >> 3) - 3
-        row[i + 1] = (packed & 7) - 3
-      }
-      decoded.set(c, row)
-      return row
+function characterRow(c) {
+  if (c < '\u3400' || c > '\u9fff') return 0
+  if (!hanRows) {
+    const rows = new Uint16Array(0xa000 - 0x3400)
+    for (let pos = 0, row = 1; pos < HAN_TABLE.length; pos += HAN_STRIDE) {
+      rows[HAN_TABLE.charCodeAt(pos) - 0x3400] = row++
     }
+    hanRows = rows
   }
+  return hanRows[c.charCodeAt(0) - 0x3400]
 }
 
 /** @param {string} text */
@@ -1040,11 +1030,15 @@ function embedding(text) {
   const sum = new Int16Array(HAN_DIM)
   let count = 0
   for (const c of new Set(text)) {
-    if (c < '\u3400' || c > '\u9fff' || HAN_SKIP.has(c)) continue
-    const row = characterVector(c)
-    if (!row) continue
+    const row = characterRow(c)
+    if (!row || HAN_SKIP.has(c)) continue
     count++
-    for (let i = 0; i < HAN_DIM; i++) sum[i] += row[i]
+    let pos = (row - 1) * HAN_STRIDE + 1
+    for (let i = 0; i < HAN_DIM; i += 2) {
+      const packed = HAN_TABLE.charCodeAt(pos++) - 35
+      sum[i] += (packed >> 3) - 3
+      sum[i + 1] += (packed & 7) - 3
+    }
   }
   let squared = 0
   for (let i = 0; i < HAN_DIM; i++) squared += sum[i] * sum[i]
@@ -1172,7 +1166,7 @@ function stableMatch(text, winner, ranked, gap, started, long = false) {
   /** @type {Vector | undefined} */
   let rest
   for (const c of new Set(text)) {
-    if (c < '\u3400' || c > '\u9fff' || HAN_SKIP.has(c) || !source.includes(c) || !characterVector(c)) continue
+    if (HAN_SKIP.has(c) || !source.includes(c) || !characterRow(c)) continue
     if (Date.now() - started > SEMANTIC_MS) return false
     shared++
     if (note.title.includes(c)) titleHits++
@@ -1333,7 +1327,7 @@ function semanticMatches(text, notes, { maybe, matches, corroborated, frequent }
   if (!kept.length && note === titleLead && !note.words && notes.length >= 3
       && bestTitle >= (small ? 0.50 : 0.42) && bestTitle - nextTitle >= (small ? 0.15 : 0.10)) {
     const title = note.title
-    const common = [...new Set(text)].filter(c => title.includes(c) && !HAN_SKIP.has(c) && characterVector(c))
+    const common = [...new Set(text)].filter(c => title.includes(c) && !HAN_SKIP.has(c) && characterRow(c))
     const spaced = common.some(a => common.some(b => Math.abs(title.indexOf(a) - title.indexOf(b)) > 1 &&
       Math.abs(text.indexOf(a) - text.indexOf(b)) > 1))
     if (spaced && (common.length >= 3 || fields.length >= 2)) return [note]

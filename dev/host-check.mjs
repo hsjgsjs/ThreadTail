@@ -142,6 +142,9 @@ async function scenario(size, stress = false) {
       firstReads: settingReads[0], warmReads: Math.max(...settingReads.slice(1)),
       maxMs: round(Math.max(...times)), runs: times.length, followMaxMs: round(Math.max(...laterTimes)) })
   } finally { vm.dispose() }
+  // Kettu reports failed runtime teardown through the host log, even when
+  // every hook succeeded and dispose() returned normally.
+  assert.deepEqual(errors, [], 'Errors during scenario shutdown')
 }
 // A full inbox can hide old chats from the first page. Exercise real host
 // error propagation for a missing ID and an unrelated temporary failure.
@@ -185,6 +188,7 @@ async function cleanup() {
     assert.equal(stored.notes.n225.summary, 'Summary 225')
     console.log({ cleanup: 'passed', lists, gets, writes })
   } finally { vm.dispose() }
+  assert.deepEqual(errors, [], 'Errors during cleanup shutdown')
 }
 await cleanup()
 await scenario(30)
