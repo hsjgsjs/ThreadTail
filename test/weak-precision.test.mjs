@@ -631,3 +631,71 @@ test('reports of a symptom are evidence even without summaries or a shared sympt
     assert.deepEqual(await idsOf(notes, '家长群里都在问班车的位置怎么乱跳', { engine }), ['shuttle'])
   }
 })
+
+test('an earlier plan that is turned down stays out, unless the message asks about it or points back elsewhere', async () => {
+  const notes = [note('form', '设备巡检记录格式', '设备巡检记录格式要列出序列号。'), ...works]
+  for (const engine of [null, drawn]) {
+    for (const text of ['不要按之前的设备巡检记录格式，做个模拟数据', '不用之前的设备巡检记录格式，随便编一组演示数据',
+      '不用之前定的设备巡检记录格式，随便编几条假数据', '别用我们上次的设备巡检记录格式，也不按之前的编号，重新设计']) {
+      for (const later of [false, true]) assert.deepEqual(await idsOf(notes, text, { engine, later }), [], text)
+    }
+    for (const text of ['要不要用之前的设备巡检记录格式', '为什么不按上次的设备巡检记录格式', '分别按之前的设备巡检记录格式和新格式写一份',
+      '继续设备巡检记录格式，但不用之前的编号', '继续设备巡检记录格式，但不用之前的编号。' + '每一项都写清楚单位。'.repeat(20),
+      '设备巡检记录格式简化一下，不用之前那么复杂',
+      '不用这个库，设备巡检记录格式怎么校验', '不要用 redis 做缓存，设备巡检记录格式怎么存']) {
+      assert.deepEqual(await idsOf(notes, text, { engine }), ['form'], text)
+    }
+  }
+})
+
+test('only a move between releases lets another release through, not any word with 从 or 到', async () => {
+  const old = [note('a', 'Lime 2.1 启动耗时', '启动耗时是40毫秒。'), note('b', 'Lime 2.2 启动耗时', '启动耗时是60毫秒。')]
+  const next = [note('c', 'Lime 3.0 启动耗时', '启动耗时是35毫秒。')]
+  for (const engine of [null, drawn]) {
+    for (const [notes, ids, texts] of [
+      [old, [], ['Lime 3.0 启动到底耗时多久', '查不到 Lime 3.0 的启动耗时', 'Lime 3.0 从来没测过启动耗时', 'Lime 3.0 启动耗时能降到 1.5 秒吗']],
+      [old, ['a', 'b'], ['升到 Lime 3.0 后启动耗时变长了', 'Lime 换到 3.0 以后启动耗时正常吗']],
+      [next, ['c'], ['Lime 从 2.2 到 3.0 启动耗时差多少', '从 Lime 2.2 换成 3.0，启动耗时要重测吗']],
+    ]) for (const text of texts) assert.deepEqual((await idsOf(notes, text, { engine })).sort(), ids, text)
+  }
+})
+
+test('a list under one suffix or product name asks for each member, and its numbers are not operands', async () => {
+  const settings = { maxAttach: 3 }
+  const each = (names, topic) => names.map((name, i) => note('n' + i, name + topic, topic + '第' + '一二三'[i] + '次才查清。'))
+  const halls = each(['1号厅', '2号厅', '3号厅'], '灯光控制故障')
+  for (const engine of [null, drawn]) {
+    for (const [notes, text] of [[halls, '1、2、3号厅灯光控制故障分别怎么修的'], [halls, '1号、2号和3号厅灯光控制故障次数各是多少？'],
+      [each(['A区', 'B区', 'C区'], '网络断连'), 'A、B、C区网络断连分别怎么处理的'],
+      [each(['Lime 2.1 ', 'Lime 2.2 ', 'Lime 2.3 '], '启动耗时'), 'Lime 2.1、2.2 和 2.3 启动耗时分别是多少？']]) {
+      assert.deepEqual((await idsOf(notes, text, { engine, settings })).sort(), ['n0', 'n1', 'n2'], text)
+    }
+    for (const text of ['4、5、6号厅灯光控制故障分别怎么修的', '1、2、3号厅各坐50人，一共多少人？']) {
+      assert.deepEqual(await idsOf(halls, text, { engine, settings }), [], text)
+    }
+  }
+})
+
+test('lengths of stay alone leave the price open, a price in the question does not', async () => {
+  const notes = [note('rent', '会议室租用阶梯价', '会议室每天900元，超过两天按八折。'), ...works]
+  for (const engine of [null, drawn]) {
+    for (const text of ['会议室租3天和租5天一共多少钱？', '会议室租 3 天和 5 天分别是多少？']) {
+      assert.deepEqual(await idsOf(notes, text, { engine }), ['rent'], text)
+    }
+    for (const text of ['会议室每天 800，租 3 天和 5 天一共多少钱？', '会议室租两天，第一天 800，第二天 600，一共多少钱？']) {
+      assert.deepEqual(await idsOf(notes, text, { engine }), [], text)
+    }
+  }
+})
+
+test('mock data by an agreed format finds the format, and a mock can still be the subject', async () => {
+  const form = note('form', '设备巡检记录格式', '设备巡检记录格式要列出序列号。')
+  const notes = [form, note('mock', 'Mock 服务端口冲突', '端口改成 4010。'), ...works]
+  for (const engine of [null, drawn]) {
+    for (const [text, id] of [['按之前定的设备巡检记录格式生成mock数据', 'form'], ['按上次的设备巡检记录格式 mock 几条数据', 'form'],
+      ['继续上次的 mock 服务', 'mock'], ['上次的 mock', 'mock']]) assert.deepEqual(await idsOf(notes, text, { engine }), [id], text)
+    // It is no product either, which would rule out a title with another one.
+    const rivals = [form, note('orca', 'Orca 工单记录格式', '工单记录格式含型号和批次。')]
+    assert.equal((await idsOf(rivals, '按之前定的工单记录格式写一份 mock 数据', { engine }))[0], 'orca')
+  }
+})

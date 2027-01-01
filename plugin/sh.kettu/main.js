@@ -1538,6 +1538,9 @@ function declines(text, later) {
   const ranges = head.length <= QUERY_CHARS + 200 ? [head] : [head.slice(0, QUERY_CHARS), head.slice(-200)]
   if (ranges.some(s => DECLINE_ZH.test(s) || DECLINE_TOPIC.test(s.trim()) || DECLINE_EN.test(s))) return 'chat'
   if (ranges.some(s => INDEPENDENT_TURN.test(s))) return 'message'
+  // Turning an earlier plan down asks for none of it, unless the message, or the opening of a long one,
+  // points back elsewhere too: "继续上次的改版，但不用之前的配色".
+  if (ranges.some(s => s.search(REJECTED_BASIS) >= 0 && !continuation(s.replace(REJECTED_BASIS, '').slice(0, 180), false, 0))) return 'message'
   // A pause or a reference to the last error may only concern the current task.
   if (ranges.some(s => PAUSE.test(s.trim()))) return later ? 'message' : 'chat'
   return null
@@ -1579,7 +1582,10 @@ const HOWTO_ASK = /(?:怎么|如何)(?:设置|配置|转义|处理|使用|写)|�
 // fictional values. Only remove a veto here. The ordinary matcher, disclosure
 // settings and refusal checks still apply.
 const PRIOR_BASIS = /(?:按(?:照)?|依照|照|基于|参考|用)(?:我们|咱们)?(?:已经?)?(?:约定|商定|定稿|敲定|确认|谈妥|定好|说好|谈好|选好|定下|既定|原有|原来|现有|之前|上次|最近|已定)|沿用|复用/
-const NEGATED_REUSE = /(?:不要|不用|不再|别|无需|不|勿)(?:再)?(?:沿用|复用|参考|基于|照搬|用|按(?:照)?)/g
+// "要不要用", "用不用" and "为什么不用" only ask, and "分别用" turns nothing down.
+const NEGATED_REUSE = /(?<!要|用(?=不用)|[么啥何])(?:不要|不用|不再|(?<!分)别|无需|不|勿)(?:再)?(?:沿用|复用|参考|基于|照搬|用|按(?:照)?)/g
+// "不用之前的报价" turns an earlier plan down. "不用之前那么复杂" is a comparison.
+const REJECTED_BASIS = new RegExp(NEGATED_REUSE.source + '(?:[我咱]们?|你)?(?:之前|以前|上次|上回|刚才)(?!那么)', 'g')
 const FICTION = /(?:完全|纯属|纯粹|全部)虚构|随(?:便|意)(?:编|填|造)|(?:数据|数值|内容)[^，,。！？!?\n]{0,4}(?:编造|虚构|随机生成)/
 const MOCK_DATA = /(?:做|写|画|生成|造|设计|搭建|用|填|放)[^，,。！？!?\n]{0,24}(?:模拟|示例|假|虚构|占位|随机|mock)[\u3400-\u9fff a-z0-9_-]{0,8}数据/i
 
@@ -1594,9 +1600,12 @@ function standaloneCalculation(prose) {
     .replace(/\b\d{4}-\d{1,2}-\d{1,2}\b/g, ' ')
     .replace(/(?<![\d.])(?:19|20)\d\d\s*(?:年|(?=(?:到|至|和|与|、|的|[-~]|$)))/g, ' ')
     .replace(/\d+\s*月(?:\s*\d+\s*[日号]?|\s*[上中下]旬)/g, ' ')
-    .replace(/[a-z][a-z+#]*\s*v?\d+(?:\.\d+)*/gi, ' ')
-    .replace(/(?<![\d.])\d+\s*号[机楼线店仓库炉棚厅车柜区室座馆站组队班]/g, ' ')
-  if (/报价|计费|收费|价格|费用|租金|费率|折扣/.test(prose) && !/\d\s*(?:元|块|分钱|%|折)/.test(stripped)) return false
+    .replace(/[a-z][a-z+#]*\s*v?\d+(?:\.\d+)*(?:\s*[、和与跟]\s*v?\d+(?:\.\d+)+)*/gi, ' ')
+    // A list of units leaves one number, as their count can be a factor: "1、2、3号厅各坐50人".
+    .replace(/(?<![\d.])(\d+\s*号?\s*[、和与跟]\s*)?(?:\d+\s*号?\s*[、和与跟]\s*)*\d+\s*号[机楼线店仓库炉棚厅车柜区室座馆站组队班]/g, '$1 ')
+  // Where all numbers count one thing, as in "租4天和租6天一共多少钱", the rate has to come from elsewhere.
+  if (!/\d\s*(?:元|块|分钱|%|折)/.test(stripped) && (/报价|计费|收费|价格|费用|租金|费率|折扣/.test(prose) ||
+      (/租|多少钱/.test(prose) && /^\D*\d[\d.]*\s*([\u3400-\u9fff])(?![^]*\d(?![\d.]*\s*\1))/.test(stripped)))) return false
   const digits = stripped.match(/\d+(?:\.\d+)?/g) ?? []
   const multipliers = stripped.match(/打[一二三四五六七八九十]+折|对折|一半|两倍|三倍|翻倍/g) ?? []
   return digits.length + multipliers.length >= 2
@@ -1913,46 +1922,33 @@ const OPPOSITES = [
 /** "水温太高", "压力不足": a quantity and which way it is off. */
 const AMOUNT = /([\u3400-\u9fff]{2})(?:太|过|偏|很|又|更|变|还)*(?:([高多大快长亮强])|([低少小慢短暗弱]|不足|不够))/g
 /** "Vue 3", "Flutter 升级到 3.19", "安卓 14". Counted things, such as "Redis 3 个节点", have no version. */
-const EDITION = /([a-z][a-z+#]*|安卓|鸿蒙|版本)\s?(?:的|从|由|已|要|刚)?(?:升级到?|降级到?|更新到|升到|降到|换到|版本)?\s?v?(\d+(?:\.\d+)*)(?![\d.]*\s?(?:[%度个条次台份天小分秒年月日号人倍元块行页张位]|[kmgt]?b\b|ms\b))/g
+const EDITION = /([a-z][a-z+#]*|安卓|鸿蒙|版本)\s?(?:的|从|由|已|要|刚)?(?:升级到?|降级到?|更新到|升到|降到|换到|版本)?\s?v?(\d+(?:\.\d+)*)(?![\d.]*\s?(?:[%度个条次台份天小分秒年月日号人倍元块行页张位]|[kmgt]?b\b|ms\b))((?:\s*(?:[、和与跟]|对比|vs\.?)\s*v?\d+(?:\.\d+)+)*)/g
 /** Names of a kind of thing. They tell no product from another. */
-const KINDS = new Set('app api ip url web ui pdf wifi wi-fi gps usb cpu gpu pc tv id ai vip ok bug log sdk'.split(' '))
+const KINDS = new Set('app api ip url web ui pdf wifi wi-fi gps usb cpu gpu pc tv id ai vip ok bug log sdk mock'.split(' '))
 
 /** @param {string} text Normalized. @returns {Map<string, string[]>} Versions by the name before them. */
 function editions(text) {
   /** @type {Map<string, string[]>} */
   const found = new Map()
-  for (const match of text.matchAll(EDITION)) {
-    const [, name, version] = match
-    const versions = [...(found.get(name) ?? []), version]
-    // A comparison can omit the second product name, as in "Tool 1.8 和 1.9".
-    const rest = text.slice(match.index + match[0].length)
-    const other = /^\s*(?:和|与|跟|、|对比|vs\.?)\s*v?(\d+(?:\.\d+)+)(?![\d.])/.exec(rest)
-    if (other) versions.push(other[1])
-    found.set(name, versions)
+  // A list names its product only once, as in "Tool 1.8、1.9 和 2.0".
+  for (const [, name, version, more] of text.matchAll(EDITION)) {
+    found.set(name, [...(found.get(name) ?? []), version, ...(more.match(/\d+(?:\.\d+)+/g) ?? [])])
   }
   return found
 }
 
-/** Numbered designations such as "3号机/5号机" or "A区/B区" identify distinct units. */
-const NUMBERED_ZH = /(?<![\d.月-])(\d+)\s*号([机楼线店仓库炉棚厅车柜区室座馆站组队班])/g
-const NUMBERED_EN = /(?<![a-z0-9])([a-z])\s*([区栋楼座厅馆线组班])(?![a-z0-9])/g
+/** Numbered designations such as "3号机/5号机" or "A区/B区" identify distinct units.
+ * A list can share its suffix, as in "1、2和3号厅" or "A、B区". */
+const NUMBERED_ZH = /(?<![\d.月-])(\d+(?:\s*号?\s*[、和与跟]\s*\d+){0,19})\s*号([机楼线店仓库炉棚厅车柜区室座馆站组队班])/g
+const NUMBERED_EN = /(?<![a-z0-9])([a-z](?:\s*[、和与跟]\s*[a-z]){0,19})\s*([区栋楼座厅馆线组班])(?![a-z0-9])/g
 
 /** @param {string} text Normalized. @returns {Map<string, string[]>} */
 function numberedEntities(text) {
   /** @type {Map<string, string[]>} */
   const found = new Map()
-  // Shared suffixes in "2、3号机" and "A与B区" name both sides.
-  for (const match of text.matchAll(NUMBERED_ZH)) {
-    const [, id, unit] = match
-    const pair = /(?<![\d.月-])(\d+)\s*(?:、|和|与|跟)\s*$/.exec(text.slice(0, match.index))
-    const key = '号' + unit
-    found.set(key, [...(found.get(key) ?? []), ...(pair ? [pair[1]] : []), id])
-  }
-  for (const match of text.matchAll(NUMBERED_EN)) {
-    const [, id, unit] = match
-    const pair = /(?<![a-z0-9])([a-z])\s*(?:、|和|与|跟)\s*$/.exec(text.slice(0, match.index))
-    const key = '_' + unit
-    found.set(key, [...(found.get(key) ?? []), ...(pair ? [pair[1]] : []), id])
+  for (const [, list, unit] of [...text.matchAll(NUMBERED_ZH), ...text.matchAll(NUMBERED_EN)]) {
+    const key = (/^\d/.test(list) ? '号' : '_') + unit
+    found.set(key, [...(found.get(key) ?? []), ...(list.match(/\d+|[a-z]/g) ?? [])])
   }
   return found
 }
@@ -1970,11 +1966,14 @@ function differentUnit(asked, title, shown) {
   return false
 }
 
+/** "从 1.9 换成 2.0" or "升到 Nori 2.0", but not "到底", "查不到 2.0" or "降到 2.5 小时". */
+const CROSS_RELEASE = /升级|更新|降级|迁移|回退|回滚|切换|兼容|(?:从[^，,。!?]{0,16}\d\.\d[^，,。!?]{0,16}|[升降回退换切迁\d]\s*到了?[a-z\s]*)\d+\.\d(?![\d.]*\s*(?:小时|分钟|秒|天|倍|%|[kmg]b?\b))/
+
 /** A direct product release lookup is more specific than a migration
  * question. A different release may still be useful during an upgrade.
  * @param {string} question @param {string} title */
 function differentRelease(question, title) {
-  if (!/\d\.\d/.test(question) || !/\d\.\d/.test(title) || /升级|更新|降级|迁移|回退|回滚|切换|兼容|从|到/.test(question)) return false
+  if (!/\d\.\d/.test(question) || !/\d\.\d/.test(title) || CROSS_RELEASE.test(question)) return false
   const theirs = editions(title)
   for (const [name, asked] of editions(question)) {
     const other = theirs.get(name)
@@ -2432,7 +2431,8 @@ async function matchHint(state, project, sessionId, query, intent, started, brow
     if (versions.length === 1) notes = notes.filter(n => versionMatches(versions[0][1], n))
     if (named && (/[\u3400-\u9fff]/.test(query) || versions.length || topic === named)) {
       subject = named
-      notes = notes.filter(n => containsName([n.title, n.summary, n.words].join(' '), named))
+      // "按之前的规范生成 mock 数据" is about that standard, not about a mock.
+      if (named !== 'mock') notes = notes.filter(n => containsName([n.title, n.summary, n.words].join(' '), named))
     }
     if (!notes.length) return
   }
